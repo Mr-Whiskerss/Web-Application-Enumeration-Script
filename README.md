@@ -1,140 +1,57 @@
 # WebRecon
 
-**Comprehensive Web Application Reconnaissance & Enumeration**
+**Web application reconnaissance and enumeration for authorised penetration tests.**
 
-A modular Python framework that orchestrates passive OSINT, active reconnaissance, content discovery, vulnerability probing, and reporting for web-application penetration testing.
+WebRecon runs the tools you already use — `nmap`, `nuclei`, `katana`, `ffuf`, `arjun`, `wpscan`, `wafw00f`, `subfinder` and others — in a sensible order, adds its own checks for the gaps between them, and collects everything into one Markdown, HTML and JSON report per target.
 
-WebRecon glues together the tools you already use — `nuclei`, `katana`, `arjun`, `ffuf`, `nmap`, `wpscan`, `wafw00f`, `subfinder` and friends — and adds its own checks for the gaps those tools leave, feeding everything into a shared discovery state so injection phases test the *real* attack surface rather than a fixed wordlist.
+> **Only scan systems you own or are authorised, in writing, to test.** See [Responsible use](#responsible-use).
 
 ---
 
 ## Contents
 
-- [Highlights](#highlights)
-- [Architecture](#architecture)
-- [Capabilities](#capabilities)
-- [Installation](#installation)
+- [What it does](#what-it-does)
+- [Install](#install)
 - [Quick start](#quick-start)
-- [Usage](#usage)
 - [Scan profiles](#scan-profiles)
-- [Authenticated scanning](#authenticated-scanning)
+- [Options](#options)
+- [Config files](#config-files)
 - [Scope enforcement](#scope-enforcement)
+- [Authenticated scanning](#authenticated-scanning)
 - [Output](#output)
+- [Resume and diff](#resume-and-diff)
 - [Integrations](#integrations)
-- [Resume & diff](#resume--diff)
-- [Development & Testing](#development--testing)
-- [Design principles](#design-principles)
+- [Project layout](#project-layout)
+- [Development](#development)
 - [Responsible use](#responsible-use)
 - [License](#license)
 
 ---
 
-## Highlights
+## What it does
 
-- **Discovery-driven** — crawler, Wayback, robots, and OpenAPI/WSDL parsing all feed a shared state (`urls`, `params`, `endpoints`) that the SQLi / XSS / SSRF / traversal phases consume. You test parameters the app actually exposes.
-- **Low false-positive by design** — catch-all routing detection, differential SSTI, JSON-shape GraphQL validation, content-signature checks on exposed-file probes, and a page-stability guard on boolean SQLi.
-- **Intrusive checks are opt-out** — the default `full` profile runs everything, including aggressive checks (time-based SQLi, request smuggling, default-credential submission). Pass `--no-intrusive` (or use `--profile stealth`) to leave them out.
-- **Resumable & batch-capable** — target-aware state file, `--resume` (skips completed phases and keeps the findings and crawl data already collected; a plain re-run starts fresh), and `-iL` list scanning with per-target outputs.
-- **Reports you can hand over** — filterable dark-themed HTML, Markdown, and structured JSON suitable for import pipelines.
-- **Professional modular architecture** — clean separation of concerns with 23+ modules for easy extension, maintenance, and testing.
+A scan runs in up to six stages. How many of them run depends on the [profile](#scan-profiles).
 
-## Architecture
+| Stage | Covers |
+|---|---|
+| 1. Passive recon | DNS, WHOIS, certificate transparency, Wayback URLs and parameters, Google dorks, email harvesting, subdomain enumeration, favicon hash, DNS posture (SPF, DMARC, DNSSEC, CAA, zone transfer) |
+| 2. Active recon | Port scan, WAF/CDN detection, virtual-host fuzzing |
+| 3. Technology and content | Tech fingerprinting and CMS/framework playbooks, robots/sitemap, crawling, OpenAPI/Swagger/WSDL parsing, exposed source and config files, directory and hidden-parameter discovery |
+| 4. HTTP analysis | Security headers and cookies, CORS, OAuth/OIDC endpoints, CSP, host header, CRLF, CSRF tokens, JWTs, HTTP methods, 401/403 handling |
+| 5. Vulnerability checks | TLS, Nikto, nuclei, JavaScript secrets, GraphQL, path traversal, open redirect, reflected input, SQL injection, SSRF, SSTI, XXE, default credentials, request smuggling, WebSockets, prototype pollution |
+| 6. Infrastructure | Cloud storage buckets, screenshots |
 
-WebRecon is built on a professional modular architecture with clear separation of concerns:
+A few things worth knowing about how it behaves:
 
-```
-web_app/
-├── core/                    # Core functionality
-│   ├── session.py          # RateLimitedSession, adaptive backoff, 429/503 handling
-│   ├── state.py            # ScanState, ScopeChecker, DiscoveredState
-│   ├── findings.py         # Finding dataclass, severity, deduplication
-│   ├── config.py           # ScanConfig / ScanProfile / TargetType dataclasses
-│   ├── exceptions.py       # WebReconException, NetworkError, ToolNotFound, …
-│   └── discovery.py        # Shared discovery state (URLs, params, endpoints)
-│
-├── phases/                  # 47 scanning phase functions (9 modules)
-│   ├── passive.py          # DNS, certs, Wayback, Google dorks, email, subdomains, favicon, DNS security
-│   ├── active.py           # Port scanning, WAF/CDN detection, vhost fuzzing
-│   ├── discovery.py        # Tech detection, playbooks, robots, crawler, content/param discovery, API schema, source exposure
-│   ├── http_analysis.py    # Headers, CORS, OAuth/OIDC, CSP, host header, CRLF, CSRF, JWT
-│   ├── vulns.py            # SSL/TLS, Nikto, Nuclei, JS analysis, GraphQL, traversal, open redirect, SSRF, SSTI, XXE, default creds, cloud buckets, WebSockets, prototype pollution, screenshots
-│   ├── http_methods.py     # HTTP methods, 403 bypass, request smuggling
-│   ├── reflection_xss.py   # Reflected input and XSS context analysis
-│   ├── sqli.py             # SQL injection detection (error, boolean, time-based)
-│   └── dns_security.py     # SPF, DMARC, DNSSEC, CAA, AXFR validation
-│
-├── integrations/            # Third-party integrations
-│   ├── webhook.py          # Discord/Slack webhook notifications
-│   └── pentestdb.py        # PentestDB API integration
-│
-├── reporting/               # Finding export formats
-│   ├── markdown.py         # Markdown report generation
-│   ├── html.py             # Interactive HTML reports with filtering/search
-│   └── json.py             # JSON export and finding diffing
-│
-├── utils/                   # Utilities and helpers
-│   ├── subprocess_runner.py # Safe command execution with error handling
-│   ├── tool_check.py       # Tool availability and permission checking
-│   ├── output.py           # Thread-safe logging and formatting
-│   └── helpers.py          # General utilities (validation, sanitization, normalization)
-│
-└── main.py                  # Work-in-progress modular orchestrator (see note below)
+- **Discovery feeds the later stages.** URLs and parameters found by the crawler, Wayback and API schemas are what the stage 5 checks test, rather than a fixed wordlist.
+- **Catch-all detection.** Sites that return `200` for every path are detected up front, so "this path exists" findings aren't false positives.
+- **Missing tools don't stop a scan.** A phase whose tool isn't installed is skipped and listed at the end, so you can see what wasn't covered.
+- **A failing phase doesn't stop a scan either.** The error is recorded, the scan moves on, and the report lists which phases failed.
+- **Rate limiting is respected.** On `429`/`503` the whole scan backs off, honouring `Retry-After`.
 
-web_app.py                   # CLI entry point — the script you run
-config.py                    # ConfigManager: YAML config files, env var expansion
+## Install
 
-tests/                       # Comprehensive test suite (350+ tests)
-├── test_core/              # Core module tests (170 tests)
-├── test_utils/             # Utility module tests (138 tests)
-├── test_reporting/         # Reporting module tests (24 tests)
-├── conftest.py             # Pytest fixtures and configuration
-└── (integration & phase tests)
-
-configs/                     # Configuration profiles
-├── config.example.yaml     # Full configuration template
-├── config.aggressive.yaml  # Fast profile (threads: 10, rate: 100)
-├── config.stealth.yaml     # Slow profile (threads: 2, rate: 10)
-└── config.minimal.yaml     # Bare essentials
-```
-
-> **Status of the split.** `web_app.py` is the working entry point. It takes its
-> core (`web_app/core`), utilities (`web_app/utils`) and reports
-> (`web_app/reporting`) from the package, so those are shared and unit-tested.
-> The phase functions themselves still live in `web_app.py`; the copies under
-> `web_app/phases/` and `web_app/main.py` are an unfinished port and are not
-> used at runtime.
-
-**Key architectural features:**
-- **Thread-safe operations** — locks for concurrent logging and state management
-- **Resumable scans** — atomic state persistence with per-target tracking
-- **Deduplication** — MD5 hashing of (title|severity|evidence) prevents duplicate findings
-- **Adaptive rate limiting** — exponential backoff for 429/503 with Retry-After header support
-- **Configuration hierarchy** — CLI > explicit config > project config > user config > defaults
-- **Comprehensive logging** — custom exception types with structured logging
-
-## Capabilities
-
-**Passive reconnaissance**
-DNS / WHOIS / ASN, certificate transparency (crt.sh), Wayback URL + parameter mining, Google dorking (via Custom Search API), email harvesting, subdomain enumeration, favicon-hash pivoting, DNS posture (SPF / DMARC / DNSSEC / CAA / AXFR).
-
-**Active reconnaissance**
-Port scanning (nmap), WAF/CDN detection, virtual-host fuzzing.
-
-**Technology & content discovery**
-Tech fingerprinting with tech-specific playbooks (WordPress, Drupal, Joomla, Laravel, Spring Boot, Tomcat, Jenkins, ASP.NET/IIS), robots/sitemap/security.txt, katana crawling, OpenAPI/Swagger/WSDL schema mining, VCS/source exposure (`.git`, `.svn`, `.env`, backups), directory & hidden-parameter discovery.
-
-**HTTP analysis**
-Security-header & cookie audit, CORS misconfiguration, OAuth/OIDC enumeration, deep CSP analysis, host-header injection, CRLF injection, CSRF token presence, JWT deep analysis (`alg:none`, weak-HMAC cracking, `kid` injection, lifetime), HTTP verb tampering, 401/403 bypass.
-
-**Vulnerability probing**
-SSL/TLS, Nikto, nuclei, JavaScript secret extraction, GraphQL, path traversal, open redirect, reflected-input/XSS context analysis, differential SQLi (error / boolean / time-based), SSRF (OOB + cloud-metadata), differential SSTI, XXE (classic + blind + SOAP + SVG), default credentials, HTTP request smuggling (CL.TE / TE.CL timing), WebSocket discovery, prototype pollution.
-
-**Infrastructure**
-Cloud storage bucket checks, screenshotting.
-
-## Installation
-
-WebRecon is modular Python framework. Clone the repo and install the Python dependencies:
+Requires Python 3.8 or newer.
 
 ```bash
 git clone https://github.com/Mr-Whiskerss/Web-Application-Enumeration-Script.git
@@ -143,160 +60,203 @@ pip install -r requirements.txt
 chmod +x web_app.py
 ```
 
-**Development & testing** — install dev dependencies:
+Run `web_app.py` from the cloned folder: it loads the `web_app/` package that sits next to it.
+
+Optional Python package:
 
 ```bash
-pip install -r requirements-dev.txt
-pytest tests/ -v  # Run test suite (350+ tests)
-```
-
-**Optional Python packages**:
-
-```bash
-pip install mmh3          # Favicon-hash pivoting
-pip install pyyaml        # YAML config support (in requirements.txt)
+pip install mmh3    # Shodan-compatible favicon hash (falls back to SHA-256 without it)
 ```
 
 ### External tools
 
-WebRecon degrades gracefully: any missing external tool is reported at the end of the run and its phase is skipped, so a partial toolset still produces a useful report. For full coverage, install:
+None of these are required, but each one you install adds coverage. On Kali or Parrot most are already present.
 
-| Tool | Purpose | Install |
+| Tool | Used for | Install |
 |---|---|---|
 | `nmap` | Port scanning | `apt install nmap` |
-| `ffuf` | Content discovery | `apt install ffuf` |
-| `nikto` | Web server scanning | `apt install nikto` |
-| `whatweb` | Tech fingerprinting | `apt install whatweb` |
-| `wafw00f` | WAF detection | `pip install wafw00f` |
+| `dig`, `nslookup`, `whois` | DNS and WHOIS lookups | `apt install dnsutils whois` |
 | `dnsrecon` | DNS enumeration | `apt install dnsrecon` |
 | `theHarvester` | Email/OSINT | `apt install theharvester` |
-| `dig` | DNS lookups | `apt install dnsutils` |
+| `subfinder` | Subdomain enumeration | `go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest` |
+| `subjack` | Subdomain takeover checks | `go install github.com/haccer/subjack@latest` |
+| `wafw00f` | WAF detection | `pip install wafw00f` |
+| `whatweb` | Tech fingerprinting | `apt install whatweb` |
+| `webanalyze` | Tech fingerprinting | `go install github.com/rverton/webanalyze/cmd/webanalyze@latest` |
 | `katana` | Crawling | `go install github.com/projectdiscovery/katana/cmd/katana@latest` |
-| `nuclei` | Templated scanning | `go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest` |
-| `subfinder` | Subdomain enum | `go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest` |
+| `ffuf` | Content and vhost discovery | `apt install ffuf` |
 | `arjun` | Hidden parameters | `pip install arjun` |
+| `nuclei` | Templated scanning | `go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest` |
+| `nikto` | Web server scanning | `apt install nikto` |
+| `testssl` | TLS analysis | `apt install testssl.sh` |
 | `wpscan` | WordPress | `gem install wpscan` |
 | `droopescan` | Drupal | `pip install droopescan` |
 | `joomscan` | Joomla | [OWASP/joomscan](https://github.com/OWASP/joomscan) |
-| `testssl.sh` | TLS analysis | `apt install testssl.sh` |
 | `gowitness` | Screenshots | `go install github.com/sensepost/gowitness@latest` |
-| `webanalyze` | Tech detection | `go install github.com/rverton/webanalyze/cmd/webanalyze@latest` |
-| `subjack` | Subdomain takeover | `go install github.com/haccer/subjack@latest` |
-
-On Kali/ParrotOS most of these are already present or one `apt`/`pipx` away.
 
 ## Quick start
 
 ```bash
-# Full scan of a single target
-./web_app.py -t example.com
+# Full scan of one target
+./web_app.py -t example.com --auto
 
-# Non-interactive full scan through Burp, with OOB callbacks for SSRF/XXE
+# Passive recon only — nothing is sent to the target's web server
+./web_app.py -t example.com --auto --profile recon
+
+# Slow and quiet, with intrusive checks left out
+./web_app.py -t example.com --auto --profile stealth
+
+# Through Burp, with an out-of-band callback host for SSRF/XXE checks
 ./web_app.py -t example.com --auto \
     --proxy http://127.0.0.1:8080 \
     --oob-url xxxxxx.oast.live
 
-# Passive-only recon (no active probes)
-./web_app.py -t example.com --profile recon
-
-# Throttled, non-intrusive assessment
-./web_app.py -t example.com --profile stealth --no-intrusive
-
-# Batch scan a list of targets
-./web_app.py -iL targets.txt --auto --profile stealth
+# A list of targets, kept inside an agreed scope
+./web_app.py -iL targets.txt --scope-file scope.txt --auto
 ```
 
-## Usage
+Targets can be a domain, an IPv4 address, either with a port (`example.com:8443`), or a full URL.
 
-```
-./web_app.py -t <target> [options]
-```
+## Scan profiles
 
-**Core**
+| Profile | Stages | Notes |
+|---|---|---|
+| `recon` | 1 | Passive only |
+| `active` | 1–4 | No vulnerability checks |
+| `full` | 1–6 | **Default.** Includes intrusive checks |
+| `stealth` | 1–6 | At least 0.5s between requests, reduced threads and rate, intrusive checks off |
+
+**The default `full` profile is intrusive.** It includes time-based SQL injection checks, request-smuggling probes, default-credential login attempts, Nikto and nuclei's intrusive templates. Add `--no-intrusive` to any profile to leave those out.
+
+## Options
+
+Run `./web_app.py --help` for the authoritative list.
+
+**Target and run**
 
 | Flag | Description |
 |---|---|
-| `-t, --target` | Target domain or IP (`host:port` also accepted) |
-| `-iL, --target-list` | File of targets, one per line (`#` comments and blanks ignored) |
-| `-o, --output` | Output file prefix |
-| `--auto` | Skip interactive prompts; run all phases non-interactively |
-| `--profile` | `recon` \| `active` \| `full` \| `stealth` (default `full`) |
-| `--threads` | Parallel phase threads |
-| `-v, --verbose` | Show external tool stderr |
+| `-t, --target` | Target domain or IP (`host:port` accepted) |
+| `-iL, --target-list` | File of targets, one per line; `#` comments and blank lines ignored |
+| `-o, --output` | Output file prefix (default `webrecon`) |
+| `--auto` | Run without interactive prompts |
+| `--profile` | `recon`, `active`, `full` or `stealth` (default `full`) |
+| `--no-intrusive` | Leave out intrusive checks |
+| `-v, --verbose` | Debug logging and external tool stderr |
 
-**Network & pacing**
+**Network and pacing**
 
 | Flag | Description |
 |---|---|
 | `--proxy` | Proxy URL, e.g. `http://127.0.0.1:8080` |
 | `--user-agent` | Custom User-Agent |
-| `--timeout` | HTTP timeout (seconds) |
-| `--rate` | Per-phase thread/rate limit |
-| `--delay` | Inter-request delay (seconds) |
-| `--full-ports` | Full port scan (`-p-`) |
+| `--timeout` | HTTP timeout in seconds (default 10) |
+| `--delay` | Minimum gap between requests in seconds; applies to WebRecon's own requests and to ffuf (default 0) |
+| `--rate` | Rate limit passed to external tools (default 50) |
+| `--threads` | Thread count passed to external tools (default 5) |
+| `--full-ports` | Scan all ports (`-p-`) |
 
-**Probing control**
+**Checks**
 
 | Flag | Description |
 |---|---|
-| `--oob-url` | OOB callback host for SSRF/XXE (interactsh/oast etc.) |
-| `--no-intrusive` | Skip intrusive checks (time-based SQLi, request smuggling, default-cred submission, nuclei intrusive tags, Nikto) |
+| `--oob-url` | Out-of-band callback host for SSRF/XXE checks |
 | `--nuclei-severity` | Nuclei severity filter (default `medium,high,critical`) |
-| `--whatweb-timeout` | WhatWeb timeout, seconds (default 120) |
-| `--arjun-timeout` | Arjun timeout, seconds (default 1200) |
-
-**Authentication**
-
-| Flag | Description |
-|---|---|
-| `--cookie` | Session cookie(s): `name=val; name2=val2` |
-| `--header` | Extra header, repeatable: `Authorization: Bearer xyz` |
-| `--auth-check-url` | URL used to verify the session is still authenticated |
-| `--auth-check-text` | Text expected in the auth-check response |
-
-**Scope, OSINT & state**
-
-| Flag | Description |
-|---|---|
-| `--scope-file` | Scope file: CIDRs (v4/v6) or domains, one per line |
-| `--google-api-key` / `--google-cx` | Google Custom Search credentials for dorking |
+| `--whatweb-timeout` | WhatWeb timeout in seconds (default 120) |
+| `--arjun-timeout` | Arjun timeout in seconds (default 1200) |
+| `--google-api-key`, `--google-cx` | Google Custom Search credentials for dorking |
 | `--google-dork-count` | Number of dorks to run (default 5) |
-| `--diff` | Previous findings JSON for diff mode |
-| `--resume` | Resume an interrupted scan |
-| `--fresh` | Clear state and start fresh |
 
-**Configuration**
+**Authentication** — see [Authenticated scanning](#authenticated-scanning)
 
 | Flag | Description |
 |---|---|
-| `-C, --config` | YAML config file (overrides defaults, CLI args take precedence) |
-| `--show-config` | Display merged configuration and exit |
+| `--cookie` | Session cookies: `name=val; name2=val2` |
+| `--header` | Extra header, repeatable: `Authorization: Bearer xyz` |
+| `--auth-check-url` | URL used to check the session is still logged in |
+| `--auth-check-text` | Text expected in that page when logged in |
 
-**Integrations & reporting**
+**Scope, state and config**
 
 | Flag | Description |
 |---|---|
-| `--webhook-url` | Discord/Slack webhook for findings at/above the threshold |
-| `--webhook-threshold` | Minimum severity to notify (`INFO`…`CRITICAL`, default `HIGH`) |
-| `--pentestdb-url` / `--pentestdb-token` | POST findings to a self-hosted findings DB |
-| `--no-html` | Skip HTML report generation |
+| `--scope-file` | File of in-scope domains and CIDRs |
+| `--resume` | Continue an interrupted scan |
+| `--fresh` | Start from scratch (already the default without `--resume`) |
+| `--diff` | Previous findings JSON to compare against |
+| `-C, --config` | YAML config file |
+| `--show-config` | Print the effective configuration and exit |
 
-Run `./web_app.py --help` for the authoritative list.
+**Reporting and integrations**
 
-## Scan profiles
-
-| Profile | What runs |
+| Flag | Description |
 |---|---|
-| `recon` | Passive OSINT only — no active probes against the target |
-| `active` | Passive + active recon + tech detection (no vulnerability scanning) |
-| `full` | Everything (default) |
-| `stealth` | Full coverage, throttled, intrusive external tools held back |
+| `--no-html` | Skip the HTML report |
+| `--webhook-url` | Discord or Slack webhook for findings |
+| `--webhook-threshold` | Minimum severity to send (default `HIGH`) |
+| `--pentestdb-url`, `--pentestdb-token` | POST findings to a self-hosted findings database |
 
-Combine `--no-intrusive` with any profile to suppress checks that send aggressive payloads or submit credentials.
+## Config files
+
+Settings you use every time can live in a YAML file instead of on the command line. Config files need PyYAML, which is in `requirements.txt`.
+
+WebRecon merges these in order, each overriding the one before:
+
+1. Built-in defaults
+2. `~/.webrecon-config.yaml`
+3. `./webrecon-config.yaml`
+4. The file given with `-C`
+5. Command-line flags
+
+```yaml
+scanning:
+  timeout: 15
+  threads: 5
+  rate: 50
+  delay: 0.2
+  full_ports: false
+  proxy: http://127.0.0.1:8080
+  user_agent: "Mozilla/5.0 (pentest; contact security@example.com)"
+
+tools:
+  whatweb_timeout: 120
+  arjun_timeout: 1200
+
+integrations:
+  webhook_url: https://hooks.slack.com/services/...
+  webhook_threshold: HIGH
+  pentestdb_url: http://127.0.0.1:5000
+  pentestdb_token: ${PENTESTDB_TOKEN}
+```
+
+Environment variables are expanded, so `threads: $WEBRECON_THREADS` works. A `-C` path that doesn't exist is an error rather than being ignored.
+
+`configs/` has ready-made examples: `config.example.yaml` (every option, commented), `config.minimal.yaml`, `config.stealth.yaml` and `config.aggressive.yaml`. Only the keys shown above are read by `web_app.py` today; the other sections in the example file are not wired in yet. See [CONFIG_SYSTEM.md](CONFIG_SYSTEM.md) for more.
+
+## Scope enforcement
+
+Give WebRecon a scope file and it refuses to scan anything outside it.
+
+```
+# scope.txt
+example.com          # also covers every subdomain
+*.example.org
+203.0.113.0/24
+2001:db8::/32
+```
+
+```bash
+./web_app.py -iL targets.txt --scope-file scope.txt --auto
+```
+
+- A target is in scope if it matches a listed domain (or is a subdomain of one), or is an IP inside a listed range.
+- A hostname that isn't listed is in scope only if **every** address it resolves to, IPv4 and IPv6, is inside a listed range.
+- Anything that can't be shown to be in scope is skipped. In a target list, skipped entries don't stop the rest.
+- A scope file that is missing or empty stops the run.
 
 ## Authenticated scanning
 
-Provide a session and, optionally, a liveness check so WebRecon can warn you if the session expires mid-scan. Cookies and extra headers are threaded through to katana, ffuf and nuclei as well as the first-party checks.
+Pass a session so the scan sees what a logged-in user sees. Add a check URL and WebRecon re-tests the session before stages 3, 4 and 5, and warns if it has expired.
 
 ```bash
 ./web_app.py -t app.example.com --auto \
@@ -306,38 +266,41 @@ Provide a session and, optionally, a liveness check so WebRecon can warn you if 
     --auth-check-text "Logout"
 ```
 
-## Scope enforcement
-
-Pass a scope file of CIDRs (IPv4/IPv6) and/or domains, one per line. Targets are resolved and checked against scope up front; anything out of scope is skipped rather than scanned. In batch mode, invalid or out-of-scope entries are skipped without aborting the run.
-
-```
-# scope.txt
-example.com
-*.example.com
-203.0.113.0/24
-2001:db8::/32
-```
-
-```bash
-./web_app.py -iL targets.txt --scope-file scope.txt --auto
-```
+Cookies are also passed to katana, ffuf, arjun and nuclei.
 
 ## Output
 
-Each target produces a set of files under the chosen prefix:
+Each target produces these files, named after the `-o` prefix (default `webrecon`). With `-iL`, the target is added to the prefix so each one gets its own set.
 
 | File | Contents |
 |---|---|
-| `<prefix>.md` | Full Markdown report with per-phase logs |
-| `<prefix>.report.html` | Filterable, dark-themed HTML report with search & severity filtering |
-| `<prefix>.findings.json` | Structured findings for import/diffing |
-| `<prefix>.state.json` | Scan state for `--resume` |
+| `<prefix>.md` | Full report, including the output of every tool that ran |
+| `<prefix>.report.html` | Self-contained HTML report with search and severity filters |
+| `<prefix>.findings.json` | Findings as structured data |
+| `<prefix>.state.json` | Completed phases, used by `--resume` |
+| `<prefix>.discovered.json` | Crawled URLs, parameters and endpoints, used by `--resume` |
 
-The run ends with a severity summary and a **tool-availability report** that explicitly lists any external tools that were missing (and therefore phases that were skipped), so coverage gaps are visible rather than silent.
+Each finding has a title, a severity (`INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`), a description, evidence, a recommendation and the phase that produced it. Duplicates are removed.
+
+The run ends with a severity count, a list of any phases that failed, and a list of tools that weren't installed.
+
+## Resume and diff
+
+```bash
+# Continue an interrupted scan
+./web_app.py -t example.com --auto --resume
+
+# Compare this scan with an earlier one
+./web_app.py -t example.com --auto --diff previous.findings.json
+```
+
+`--resume` skips the phases that already finished and keeps the findings and crawl data collected so far. Without it, a re-run starts from scratch and overwrites the previous output for that prefix.
+
+`--diff` adds a section to the report listing findings that are new, resolved or unchanged since the earlier file.
 
 ## Integrations
 
-**Webhooks** — push findings at or above `--webhook-threshold` to a Discord or Slack incoming webhook (auto-detected from the URL):
+**Webhooks.** Findings at or above the threshold are posted as they're found. Discord and Slack are both supported; the format is chosen from the URL.
 
 ```bash
 ./web_app.py -t example.com --auto \
@@ -345,79 +308,69 @@ The run ends with a severity summary and a **tool-availability report** that exp
     --webhook-threshold HIGH
 ```
 
-**Findings DB** — POST each finding to a self-hosted instance:
+**Findings database.** Every finding is sent as JSON to `<url>/api/findings`, with the token as a bearer header.
 
 ```bash
 ./web_app.py -t example.com --auto \
     --pentestdb-url http://127.0.0.1:5000 \
-    --pentestdb-token <bearer>
+    --pentestdb-token <token>
 ```
 
-## Resume & diff
+## Project layout
 
-```bash
-# Resume an interrupted scan (state is target-aware)
-./web_app.py -t example.com --resume
+```
+web_app.py              The script you run: CLI, phase functions, orchestration
+config.py               Config-file loading, merging and validation
+configs/                Example YAML configs
 
-# Compare this run against a previous export (new / resolved / unchanged)
-./web_app.py -t example.com --auto --diff example.findings.json
+web_app/
+├── core/               Shared by web_app.py and covered by the tests
+│   ├── session.py      Rate-limited HTTP session, scheme detection, auth check
+│   ├── state.py        Scan state, scope checker, discovered URLs/params
+│   ├── findings.py     Finding store, dedup, save/load, webhook and DB push
+│   ├── config.py       ScanConfig, ScanProfile, TargetType
+│   └── exceptions.py   Error types
+├── utils/              Report logging, command runner, input validation, tool checks
+├── reporting/          HTML, Markdown and JSON output
+├── integrations/       Webhook and findings-DB clients
+├── phases/             Unfinished port of the phase functions — not used at runtime
+└── main.py             Unfinished modular entry point — not used at runtime
+
+tests/                  Unit and regression tests
+Old_Bash_Version/       The original Bash scripts, kept for reference
 ```
 
-## Development & Testing
+The phase functions still live in `web_app.py`. The copies in `web_app/phases/` and `web_app/main.py` are a partial port that doesn't import cleanly yet, so change phases in `web_app.py`.
 
-WebRecon includes a comprehensive test suite with 350+ tests across all modules:
+## Development
 
 ```bash
-# Install dev dependencies
 pip install -r requirements-dev.txt
-
-# Run all tests
-pytest tests/ -v
-
-# Run with coverage report
-pytest tests/ --cov=web_app --cov-report=html
-
-# Run specific test module
-pytest tests/test_core/test_findings.py -v
-
-# Run tests in parallel
-pytest tests/ -n auto
+pytest                                   # whole suite, a few seconds, no network
+pytest tests/test_regressions.py -v      # one file
+pytest --cov=web_app --cov-report=html   # with coverage
 ```
 
-**Test structure:**
-- `tests/test_core/` — 170 tests for core modules (config, findings, state, session, discovery)
-- `tests/test_utils/` — 138 tests for utility modules (helpers, subprocess, tool_check, output)
-- `tests/test_reporting/` — 24 tests for reporting formats (markdown, html, json)
-- `tests/test_integrations.py` — 24 tests for webhooks and PentestDB
-- `tests/test_phases_sample.py` — 14 tests for sample phases
+The tests mock all network and tool calls. `tests/test_phases_sample.py` is skipped until the `web_app/phases/` port is finished.
 
-All tests use mocking to avoid external dependencies and execute in <5 seconds.
+To add a check:
 
-**Extending WebRecon:**
-1. Add a new phase function in `web_app/phases/<phase_type>.py`
-2. Import it in `web_app/main.py` and call it in the phase execution loop
-3. Add unit tests in `tests/test_phases/test_<name>.py`
-4. Run `pytest` to verify
+1. Write a `phase_<name>(target, cfg, out, state)` function in `web_app.py`. Return early if `state.done("<name>")`, report with `add_finding(...)`, and call `state.mark("<name>")` at the end.
+2. Call it from `run_single_target` with `run(phase_<name>, target, cfg, out, state)` in the stage it belongs to.
+3. If it sends aggressive traffic, skip it when `cfg.no_intrusive` is set.
+4. Add a test and run `pytest`.
 
-See [TESTING.md](TESTING.md) for detailed testing guide.
-
-## Design principles
-
-- **Discovery feeds injection.** No phase tests in isolation; crawled and mined URLs/params drive the vulnerability phases.
-- **Prove before you report.** Content signatures, differential payloads, and stability guards keep 200s and dynamic pages from becoming findings.
-- **Aggressive is opt-in.** Anything that could cause lockouts, desync, or side effects sits behind `--no-intrusive`.
-- **Graceful degradation.** Missing an external tool skips a phase and is reported — it never crashes the run.
-- **Reproducible.** State files, resume, and diff mode make repeat assessments comparable.
-- **Modular & maintainable.** Clean architecture with 23+ modules, comprehensive test coverage, and clear separation of concerns.
+See [TESTING.md](TESTING.md) for more on the test suite.
 
 ## Responsible use
 
-WebRecon sends live, and in intrusive mode aggressive, traffic to its targets. Only run it against systems you own or are **explicitly authorised, in writing, to test**. Unauthorised scanning may be illegal in your jurisdiction and can cause disruption. Use `--scope-file` to keep testing inside agreed boundaries, prefer `--profile recon` or `--no-intrusive` when validating scope, and follow the rules of engagement for your assessment. You are responsible for how you use this tool.
+WebRecon sends live traffic to its targets, and in the default profile some of that traffic is aggressive: it can trigger alerts, lock accounts or disturb fragile services.
+
+- Only run it against systems you own or have **explicit written permission** to test. Scanning without permission may be illegal where you are.
+- Use `--scope-file` to keep a scan inside the agreed boundaries.
+- Start with `--profile recon` or `--no-intrusive` when you're confirming scope or the target is sensitive.
+- Follow the rules of engagement for your assessment. You are responsible for how you use this tool.
 
 ## License
 
-Released under the **GPL-3.0** license.
-
-> Project: <https://github.com/Mr-Whiskerss/Web-Application-Enumeration-Script>
->
-> Built with modular architecture, comprehensive configuration system, structured error handling, and 350+ unit tests. Designed for professional penetration testing workflows.
+Released under the [GPL-3.0](LICENSE) license.
