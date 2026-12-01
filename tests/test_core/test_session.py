@@ -36,9 +36,8 @@ class TestRateLimitedSession:
         session = RateLimitedSession()
         assert isinstance(session, requests.Session)
 
-    @patch('web_app.core.session.RateLimitedSession.request', wraps=RateLimitedSession.request)
     @patch('requests.Session.request')
-    def test_ratelimited_session_successful_request(self, mock_super_request, mock_wrapper):
+    def test_ratelimited_session_successful_request(self, mock_super_request):
         """Test successful request through rate-limited session."""
         mock_response = Mock()
         mock_response.status_code = 200

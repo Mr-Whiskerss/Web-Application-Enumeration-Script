@@ -19,9 +19,9 @@ logger = None
 # EXCEPTIONS
 # ═════════════════════════════════════════════════════════════════════════════
 
-class ToolNotFound(Exception):
-    """Tool is not installed or not in PATH."""
-    pass
+# One ToolNotFound type for the whole tool (was redefined here, so an
+# `except ToolNotFound` elsewhere never matched what run_cmd raised).
+from web_app.core.exceptions import ToolNotFound  # noqa: E402
 
 
 def run_cmd(cmd: List[str], desc: str, output_file: str, config,

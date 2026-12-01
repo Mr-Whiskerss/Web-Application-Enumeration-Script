@@ -69,102 +69,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse, urljoin, parse_qs, quote
 from collections import Counter
 
-# ── Custom Exceptions ────────────────────────────────────────────────────────
-class WebReconException(Exception):
-    """Base exception for WebRecon errors."""
-    pass
-
-class ToolNotFound(WebReconException):
-    """Tool is not installed or not in PATH."""
-    pass
-
-class NetworkError(WebReconException):
-    """Network-related error (connection, timeout, DNS)."""
-    pass
-
-class ParseError(WebReconException):
-    """Error parsing response or data."""
-    pass
-
-class ConfigError(WebReconException):
-    """Configuration error."""
-    pass
-
-# ── Logger Setup ─────────────────────────────────────────────────────────────
-def setup_logging(verbose: bool = False) -> logging.Logger:
-    """Configure logging for the scanner."""
-    level = logging.DEBUG if verbose else logging.INFO
-    logger = logging.getLogger("webrecon")
-    logger.setLevel(level)
-
-    # Console handler
-    handler = logging.StreamHandler()
-    handler.setLevel(level)
-    formatter = logging.Formatter(
-        fmt="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
-    )
-    handler.setFormatter(formatter)
-
-    if not logger.handlers:
-        logger.addHandler(handler)
-
-    return logger
-
-logger = None  # Set in main()
-
-# ── Config module ─────────────────────────────────────────────────────────────
-try:
-    from config import ConfigManager, print_config, validate_config
-    HAS_CONFIG = True
-except ImportError:
-    HAS_CONFIG = False
-
-# ── Reporting module ──────────────────────────────────────────────────────────
-try:
-    from web_app.reporting import write_html_report
-except ImportError:
-    # Fallback: define stub if module not available
-    def write_html_report(*args, **kwargs):
-        raise ImportError("web_app.reporting module not available")
-
-# ── Output module ─────────────────────────────────────────────────────────────
-try:
-    from web_app.utils.output import (
-        _log, section, _log_finding_to_report, save_findings, run_cmd
-    )
-except ImportError:
-    # Fallback: define stubs if module not available
-    def _log(*args, **kwargs):
-        raise ImportError("web_app.utils.output module not available")
-    def section(*args, **kwargs):
-        raise ImportError("web_app.utils.output module not available")
-    def _log_finding_to_report(*args, **kwargs):
-        raise ImportError("web_app.utils.output module not available")
-    def save_findings(*args, **kwargs):
-        raise ImportError("web_app.utils.output module not available")
-    def run_cmd(*args, **kwargs):
-        raise ImportError("web_app.utils.output module not available")
-
-# ── Helpers module ────────────────────────────────────────────────────────────
-try:
-    from web_app.utils.helpers import (
-        normalise, validate, sanitise, yes_no, diff_findings
-    )
-except ImportError:
-    # Fallback: define stubs if module not available
-    def normalise(raw: str) -> str:
-        raise ImportError("web_app.utils.helpers module not available")
-    def validate(target: str):
-        raise ImportError("web_app.utils.helpers module not available")
-    def sanitise(value: str) -> str:
-        raise ImportError("web_app.utils.helpers module not available")
-    def yes_no(prompt: str) -> bool:
-        raise ImportError("web_app.utils.helpers module not available")
-    def diff_findings(current, prev_file: str):
-        raise ImportError("web_app.utils.helpers module not available")
-
 # ── Dependency checks ────────────────────────────────────────────────────────
+# Done first: the web_app package below needs these too, and a missing
+# dependency should produce one clear message rather than a traceback.
 _MISSING = []
 try:
     import requests
@@ -178,10 +85,10 @@ try:
     _cinit(autoreset=True)
 except ImportError:
     _MISSING.append("colorama")
-    class Fore:
-        RED=GREEN=YELLOW=BLUE=CYAN=MAGENTA=WHITE=""
-    class Style:
-        RESET_ALL=BRIGHT=""
+
+if _MISSING:
+    print(f"[!] Missing required packages: pip install {' '.join(_MISSING)}")
+    sys.exit(1)
 
 # Optional deps — degrade gracefully
 try:
@@ -190,639 +97,61 @@ try:
 except ImportError:
     _HAS_MMH3 = False
 
-if _MISSING:
-    print(f"[!] Missing required packages: pip install {' '.join(_MISSING)}")
+# ── Shared core (web_app/ package) ───────────────────────────────────────────
+# Sessions, scan state, scope checking, findings and the config dataclasses
+# live in the package and are imported here, so the code the test-suite
+# exercises is the code that actually runs.
+try:
+    from web_app.core import (
+        WebReconException, ToolNotFound, NetworkError, ParseError, ConfigError,
+        RateLimitedSession, make_session, detect_scheme, revalidate_session,
+        ScanState, ScopeChecker, DiscoveredState, DISCOVERED,
+        Finding, Severity, add_finding, webhook_notify, pentestdb_push,
+        save_findings, load_findings, restore_findings, clear_findings,
+        ScanConfig, ScanProfile, TargetType, DEFAULT_UA, DEFAULT_TIMEOUT,
+    )
+    from web_app.core.findings import _findings, _findings_lock, _finding_keys
+    from web_app.reporting import write_html_report
+    from web_app.utils.output import _log, section, _log_finding_to_report, run_cmd
+    from web_app.utils.helpers import normalise, validate, sanitise, yes_no, diff_findings
+    from web_app.utils.tool_check import (
+        _tool_ok, _is_root, _sudo, _MISSING_TOOLS, _MISSING_TOOLS_LOCK,
+    )
+except ImportError as _e:
+    print(f"[!] Could not load the web_app/ package next to this script: {_e}\n"
+          f"    Run web_app.py from a full checkout of the repository.")
     sys.exit(1)
 
+# ── Config-file support (optional: needs PyYAML) ─────────────────────────────
+try:
+    from config import ConfigManager, print_config, validate_config, HAS_YAML
+    HAS_CONFIG = True
+except ImportError:
+    HAS_CONFIG = HAS_YAML = False
+
+# ── Logger Setup ─────────────────────────────────────────────────────────────
+logger = logging.getLogger("webrecon")
+
+
+def setup_logging(verbose: bool = False) -> logging.Logger:
+    """Configure logging for the scanner."""
+    level = logging.DEBUG if verbose else logging.INFO
+    logger.setLevel(level)
+
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter(
+            fmt="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S"))
+        logger.addHandler(handler)
+    for handler in logger.handlers:
+        handler.setLevel(level)
+
+    return logger
+
+
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION        = "3.3.0"
-DEFAULT_UA     = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                  "AppleWebKit/537.36 (KHTML, like Gecko) "
-                  "Chrome/120.0.0.0 Safari/537.36")
-DEFAULT_TIMEOUT = 10
-
-# ═════════════════════════════════════════════════════════════════════════════
-# DATA STRUCTURES
-# ═════════════════════════════════════════════════════════════════════════════
-
-class Severity(str, Enum):
-    INFO     = "INFO"
-    LOW      = "LOW"
-    MEDIUM   = "MEDIUM"
-    HIGH     = "HIGH"
-    CRITICAL = "CRITICAL"
-
-class TargetType(Enum):
-    IP     = "ip"
-    DOMAIN = "domain"
-
-class ScanProfile(str, Enum):
-    RECON   = "recon"    # Passive only — no active probes
-    ACTIVE  = "active"   # Passive + active recon + tech (no vuln scan)
-    FULL    = "full"     # Everything
-    STEALTH = "stealth"  # Full but throttled, no intrusive tools
-
-@dataclass
-class Finding:
-    title:          str
-    severity:       Severity
-    description:    str
-    evidence:       str = ""
-    recommendation: str = ""
-    phase:          str = ""
-    timestamp:      str = field(default_factory=lambda: datetime.now().isoformat())
-
-@dataclass
-class ScanConfig:
-    target:          str
-    target_type:     TargetType
-    base_url:        str
-    output_prefix:   str
-    proxy:           Optional[str]  = None
-    user_agent:      str            = DEFAULT_UA
-    timeout:         int            = DEFAULT_TIMEOUT
-    oob_url:         Optional[str]  = None
-    scope_file:      Optional[str]  = None
-    auto:            bool           = False
-    rate:            int            = 50
-    delay:           float          = 0.0
-    full_ports:      bool           = False
-    google_api_key:  Optional[str]  = None
-    google_cx:       Optional[str]  = None
-    google_dork_count: int          = 5
-    diff_file:       Optional[str]  = None
-    threads:         int            = 5
-    verbose:         bool           = False
-    # Auth
-    cookie:          Optional[str]  = None
-    extra_headers:   List[str]      = field(default_factory=list)
-    auth_check_url:  Optional[str]  = None
-    auth_check_text: Optional[str]  = None
-    # Integrations
-    webhook_url:     Optional[str]  = None
-    webhook_threshold: Severity     = Severity.HIGH
-    pentestdb_url:   Optional[str]  = None
-    pentestdb_token: Optional[str]  = None
-    # Scan control
-    profile:         ScanProfile    = ScanProfile.FULL
-    no_intrusive:    bool           = False
-    nuclei_severity: str            = "medium,high,critical"
-    html_report:     bool           = True
-    # Tool timeouts
-    whatweb_timeout: int            = 120
-    arjun_timeout:   int            = 1200
-    # Catch-all baseline (filled in at scan start)
-    catchall_active: bool           = False
-    catchall_size:   int            = 0
-    catchall_body:   str            = ""
-
-# ═════════════════════════════════════════════════════════════════════════════
-# ADAPTIVE RATE-LIMITED SESSION
-# ═════════════════════════════════════════════════════════════════════════════
-
-class RateLimitedSession(requests.Session):
-    """Sessions share class-level backoff so the whole scan throttles together."""
-    _lock              = threading.Lock()
-    _consecutive_429   = 0
-    _backoff_until     = 0.0
-    _announced_backoff = False
-
-    def request(self, method, url, **kwargs):
-        """Make HTTP request with rate-limit handling and backoff."""
-        # Respect any active backoff window
-        with RateLimitedSession._lock:
-            wait = RateLimitedSession._backoff_until - time.time()
-        if wait > 0:
-            time.sleep(min(wait, 120))
-
-        try:
-            resp = super().request(method, url, **kwargs)
-        except requests.exceptions.ConnectTimeout:
-            if logger:
-                logger.debug(f"Connection timeout on {method} {url}")
-            raise NetworkError(f"Connection timeout: {url}") from None
-        except requests.exceptions.ReadTimeout:
-            if logger:
-                logger.debug(f"Read timeout on {method} {url}")
-            raise NetworkError(f"Read timeout: {url}") from None
-        except requests.exceptions.ConnectionError as e:
-            if logger:
-                logger.debug(f"Connection error on {method} {url}: {e}")
-            raise NetworkError(f"Connection error: {url}") from e
-        except requests.exceptions.RequestException as e:
-            if logger:
-                logger.debug(f"Request exception on {method} {url}: {e}")
-            raise NetworkError(f"Request failed: {url}") from e
-
-        # Handle rate limiting
-        if resp.status_code in (429, 503):
-            retry_after = None
-            ra_raw = resp.headers.get("Retry-After")
-
-            if ra_raw:
-                ra_raw = ra_raw.strip()
-                if ra_raw.isdigit():
-                    retry_after = int(ra_raw)
-                else:
-                    try:
-                        from email.utils import parsedate_to_datetime
-                        dt = parsedate_to_datetime(ra_raw)
-                        retry_after = max(0, (dt.timestamp() - time.time()))
-                    except Exception as e:
-                        if logger:
-                            logger.debug(f"Failed to parse Retry-After header: {e}")
-                        retry_after = None
-
-            with RateLimitedSession._lock:
-                RateLimitedSession._consecutive_429 += 1
-                expo = min(2 ** RateLimitedSession._consecutive_429, 60)
-                # Cap a server-requested wait at 120s so a hostile/broken header
-                # can't stall the whole scan indefinitely.
-                backoff = min(retry_after, 120) if retry_after is not None else expo
-                RateLimitedSession._backoff_until = time.time() + backoff
-
-                if not RateLimitedSession._announced_backoff:
-                    src = "Retry-After" if retry_after is not None else "exponential"
-                    print(f"  {Fore.YELLOW}⏱ Rate limited (HTTP {resp.status_code}) "
-                          f"— backing off {backoff:.0f}s ({src})")
-                    RateLimitedSession._announced_backoff = True
-                    if logger:
-                        logger.warning(f"Rate limited: {resp.status_code}, backing off {backoff:.0f}s")
-
-        elif resp.status_code < 400:
-            with RateLimitedSession._lock:
-                if RateLimitedSession._consecutive_429 > 0:
-                    RateLimitedSession._consecutive_429 = 0
-                    RateLimitedSession._announced_backoff = False
-
-        return resp
-
-# ═════════════════════════════════════════════════════════════════════════════
-# DISCOVERED STATE (crawler → param discovery → SSRF/SSTI/etc)
-# ═════════════════════════════════════════════════════════════════════════════
-
-class DiscoveredState:
-    def __init__(self):
-        self._lock  = threading.Lock()
-        self.urls:   Set[str] = set()
-        self.params: Set[str] = set()
-        self.endpoints: Set[str] = set()   # (path-only, no query)
-
-    def add_urls(self, urls):
-        with self._lock:
-            for u in urls:
-                if not u:
-                    continue
-                self.urls.add(u)
-                try:
-                    parsed = urlparse(u)
-                    if parsed.path:
-                        self.endpoints.add(parsed.path)
-                    if parsed.query:
-                        for k in parse_qs(parsed.query).keys():
-                            self.params.add(k)
-                except Exception:
-                    pass
-
-    def add_params(self, params):
-        with self._lock:
-            self.params.update(p for p in params if p)
-
-    def get_urls_with_params(self, limit: int = 50) -> List[str]:
-        with self._lock:
-            return [u for u in self.urls if '?' in u and '=' in u][:limit]
-
-DISCOVERED = DiscoveredState()
-
-# ═════════════════════════════════════════════════════════════════════════════
-# FINDINGS STORE + HOOKS (webhook / pentestdb)
-# ═════════════════════════════════════════════════════════════════════════════
-
-_findings: List[Finding] = []
-_findings_lock = threading.Lock()
-_finding_keys: Set[str] = set()   # dedup on (title | severity | evidence-hash)
-_SEV_ORDER = {Severity.INFO:0, Severity.LOW:1, Severity.MEDIUM:2,
-              Severity.HIGH:3, Severity.CRITICAL:4}
-
-def add_finding(f: Finding, output_file: str, cfg: Optional[ScanConfig] = None):
-    # Suppress exact duplicates — crawled params feed several phases, so the
-    # same issue can otherwise be emitted (and webhook-pushed) multiple times.
-    key = (f"{f.title}|{f.severity.value}|"
-           f"{hashlib.md5((f.evidence or '').encode()).hexdigest()}")
-    with _findings_lock:
-        if key in _finding_keys:
-            return
-        _finding_keys.add(key)
-        _findings.append(f)
-    color = {
-        Severity.INFO:     Fore.CYAN,
-        Severity.LOW:      Fore.GREEN,
-        Severity.MEDIUM:   Fore.YELLOW,
-        Severity.HIGH:     Fore.RED,
-        Severity.CRITICAL: Fore.MAGENTA,
-    }.get(f.severity, Fore.WHITE)
-    print(f"  {color}[{f.severity.value}] {f.title}")
-    _log_finding_to_report(f, output_file)
-
-    # Push to webhook / pentestdb if configured and severity warrants
-    if cfg:
-        try:
-            if cfg.webhook_url and _SEV_ORDER[f.severity] >= _SEV_ORDER[cfg.webhook_threshold]:
-                webhook_notify(f, cfg)
-        except Exception as e:
-            if cfg.verbose:
-                print(f"  {Fore.YELLOW}⚠ webhook: {e}")
-        try:
-            if cfg.pentestdb_url:
-                pentestdb_push(f, cfg)
-        except Exception as e:
-            if cfg.verbose:
-                print(f"  {Fore.YELLOW}⚠ pentestdb: {e}")
-
-# ═════════════════════════════════════════════════════════════════════════════
-# WEBHOOK NOTIFIER (Discord / Slack compatible)
-# ═════════════════════════════════════════════════════════════════════════════
-
-def webhook_notify(f: Finding, cfg: ScanConfig):
-    """POST a finding to a Discord/Slack incoming webhook URL."""
-    color_map = {Severity.INFO: 0x3498db, Severity.LOW: 0x2ecc71,
-                 Severity.MEDIUM: 0xf1c40f, Severity.HIGH: 0xe67e22,
-                 Severity.CRITICAL: 0xe74c3c}
-    url = cfg.webhook_url
-    if not url:
-        return
-
-    try:
-        # Discord-style embed
-        if "discord" in url.lower():
-            payload = {
-                "embeds": [{
-                    "title":       f"[{f.severity.value}] {f.title}",
-                    "description": f.description[:1500],
-                    "color":       color_map.get(f.severity, 0x95a5a6),
-                    "fields": [
-                        {"name": "Target", "value": cfg.target, "inline": True},
-                        {"name": "Phase",  "value": f.phase or "n/a", "inline": True},
-                    ],
-                    "timestamp": f.timestamp,
-                }]
-            }
-        else:
-            # Slack-style
-            payload = {
-                "text": f"*[{f.severity.value}]* {f.title}\n"
-                        f"_Target:_ `{cfg.target}` | _Phase:_ `{f.phase}`\n"
-                        f"{f.description[:1500]}"
-            }
-
-        proxies = {"http": cfg.proxy, "https": cfg.proxy} if cfg.proxy else None
-        resp = requests.post(url, json=payload, timeout=5, verify=False, proxies=proxies)
-
-        if resp.status_code >= 400:
-            if logger:
-                logger.warning(f"Webhook notification failed: HTTP {resp.status_code}")
-        elif logger:
-            logger.debug(f"Webhook notification sent for {f.severity.value}: {f.title}")
-
-    except requests.exceptions.Timeout:
-        if logger:
-            logger.warning("Webhook notification timed out")
-    except requests.exceptions.RequestException as e:
-        if logger:
-            logger.warning(f"Webhook notification failed: {type(e).__name__}: {e}")
-    except Exception as e:
-        if logger:
-            logger.error(f"Unexpected error in webhook notification: {e}")
-
-# ═════════════════════════════════════════════════════════════════════════════
-# PENTESTDB PUSHER
-# ═════════════════════════════════════════════════════════════════════════════
-
-def pentestdb_push(f: Finding, cfg: ScanConfig):
-    """POST finding to a self-hosted pentestdb instance.
-    Expected API: POST {pentestdb_url}/api/findings with JSON body.
-    Adapt endpoint path to match your deployment."""
-    if not cfg.pentestdb_url:
-        return
-
-    try:
-        endpoint = cfg.pentestdb_url.rstrip('/') + "/api/findings"
-        payload = {
-            "target":         cfg.target,
-            "title":          f.title,
-            "severity":       f.severity.value,
-            "description":    f.description,
-            "evidence":       f.evidence,
-            "recommendation": f.recommendation,
-            "phase":          f.phase,
-            "timestamp":      f.timestamp,
-            "tool":           f"WebRecon v{VERSION}",
-        }
-        headers = {"Content-Type": "application/json"}
-        if cfg.pentestdb_token:
-            headers["Authorization"] = f"Bearer {cfg.pentestdb_token}"
-
-        resp = requests.post(endpoint, json=payload, headers=headers,
-                            timeout=10, verify=False)
-
-        if resp.status_code >= 400:
-            if logger:
-                logger.warning(f"PentestDB push failed: HTTP {resp.status_code}")
-        elif logger:
-            logger.debug(f"Finding pushed to PentestDB: {f.title}")
-
-    except requests.exceptions.Timeout:
-        if logger:
-            logger.warning("PentestDB push timed out")
-    except requests.exceptions.RequestException as e:
-        if logger:
-            logger.warning(f"PentestDB push failed: {type(e).__name__}: {e}")
-    except Exception as e:
-        if logger:
-            logger.error(f"Unexpected error pushing to PentestDB: {e}")
-
-# ═════════════════════════════════════════════════════════════════════════════
-# SCOPE ENFORCEMENT (fixed: IPv6, resolved-IP check)
-# ═════════════════════════════════════════════════════════════════════════════
-
-class ScopeChecker:
-    def __init__(self, scope_file: Optional[str] = None):
-        self.domains: List[str] = []
-        self.cidrs:   List = []  # IPv4Network | IPv6Network
-        self.enabled  = scope_file is not None
-        if scope_file and os.path.exists(scope_file):
-            for line in open(scope_file):
-                line = line.strip()
-                if not line or line.startswith('#'):
-                    continue
-                # Try IPv4 then IPv6 network, fall back to domain
-                try:
-                    self.cidrs.append(ipaddress.IPv4Network(line, strict=False))
-                    continue
-                except ValueError:
-                    pass
-                try:
-                    self.cidrs.append(ipaddress.IPv6Network(line, strict=False))
-                    continue
-                except ValueError:
-                    pass
-                self.domains.append(line.lower().lstrip('*.'))
-
-    def check(self, target: str) -> bool:
-        if not self.enabled:
-            return True
-        # IP literal check
-        try:
-            addr = ipaddress.ip_address(target)
-            # addr in net is False (not an error) across mismatched IP versions,
-            # so a plain membership test is both correct and readable.
-            return any(addr in net for net in self.cidrs)
-        except ValueError:
-            pass
-        # Domain match
-        t = target.lower()
-        if any(t == d or t.endswith('.' + d) for d in self.domains):
-            return True
-        # Resolve domain → check IP against CIDRs
-        if self.cidrs:
-            try:
-                resolved = socket.gethostbyname(target)
-                addr = ipaddress.ip_address(resolved)
-                for net in self.cidrs:
-                    try:
-                        if addr in net:
-                            return True
-                    except (TypeError, ValueError):
-                        continue
-            except Exception:
-                pass
-        return False
-
-# ═════════════════════════════════════════════════════════════════════════════
-# SCAN STATE (RESUMABILITY)
-# ═════════════════════════════════════════════════════════════════════════════
-
-class ScanState:
-    def __init__(self, state_file: str, target: str):
-        self._file   = state_file
-        self._target = target
-        self._done: List[str] = []
-        self._start  = datetime.now().isoformat()
-
-        if os.path.exists(state_file):
-            try:
-                with open(state_file, 'r') as fh:
-                    d = json.load(fh)
-                    saved_target = d.get("target")
-
-                    # Target mismatch → auto-clear to prevent cross-target state collision
-                    if saved_target and saved_target != target:
-                        print(f"{Fore.YELLOW}  [STATE] Previous state was for '{saved_target}' — "
-                              f"clearing (current target: '{target}')")
-                        try:
-                            os.remove(state_file)
-                        except OSError as e:
-                            if logger:
-                                logger.warning(f"Failed to remove old state file: {e}")
-                        return
-
-                    self._done  = d.get("done", [])
-                    self._start = d.get("start", self._start)
-
-                    if self._done:
-                        print(f"{Fore.YELLOW}  [RESUME] Completed phases: {', '.join(self._done)}")
-                        if logger:
-                            logger.info(f"Resuming scan with completed phases: {self._done}")
-
-            except json.JSONDecodeError as e:
-                if logger:
-                    logger.warning(f"Corrupted state file (invalid JSON): {e}. Starting fresh.")
-                print(f"{Fore.YELLOW}  [STATE] State file corrupted, starting fresh.")
-            except IOError as e:
-                if logger:
-                    logger.warning(f"Failed to read state file: {e}")
-                print(f"{Fore.YELLOW}  [STATE] Could not read state file, starting fresh.")
-            except Exception as e:
-                if logger:
-                    logger.error(f"Unexpected error loading state: {e}")
-                print(f"{Fore.YELLOW}  [STATE] Unexpected error loading state, starting fresh.")
-
-    def done(self, phase: str) -> bool:
-        return phase in self._done
-
-    def mark(self, phase: str):
-        """Mark a phase as complete. Uses atomic write to prevent corruption."""
-        if phase not in self._done:
-            self._done.append(phase)
-
-            try:
-                # Write to a temporary file first, then rename (atomic on POSIX)
-                temp_file = self._file + ".tmp"
-                with open(temp_file, 'w') as fh:
-                    json.dump({
-                        "target":  self._target,
-                        "done":    self._done,
-                        "start":   self._start,
-                        "updated": datetime.now().isoformat()
-                    }, fh, indent=2)
-
-                # Atomic rename
-                if os.name == 'nt':  # Windows
-                    if os.path.exists(self._file):
-                        os.replace(temp_file, self._file)
-                    else:
-                        os.rename(temp_file, self._file)
-                else:  # POSIX
-                    os.replace(temp_file, self._file)
-
-                if logger:
-                    logger.debug(f"Marked phase as complete: {phase}")
-
-            except IOError as e:
-                if logger:
-                    logger.error(f"Failed to write state file: {e}")
-            except Exception as e:
-                if logger:
-                    logger.error(f"Unexpected error marking phase: {e}")
-
-    def clear(self):
-        self._done = []
-        if os.path.exists(self._file):
-            os.remove(self._file)
-
-# ═════════════════════════════════════════════════════════════════════════════
-# HTTP SESSION (auth-aware, rate-limited)
-# ═════════════════════════════════════════════════════════════════════════════
-
-def make_session(config: ScanConfig) -> "requests.Session":
-    s = RateLimitedSession()
-    s.headers["User-Agent"] = config.user_agent
-    s.verify = False
-    if config.proxy:
-        s.proxies = {"http": config.proxy, "https": config.proxy}
-    # Authenticated session: cookies
-    if config.cookie:
-        for kv in config.cookie.split(';'):
-            kv = kv.strip()
-            if '=' in kv:
-                k, v = kv.split('=', 1)
-                s.cookies.set(k.strip(), v.strip())
-    # Extra headers (Authorization: Bearer …, X-API-Key: …, etc.)
-    if config.extra_headers:
-        for h in config.extra_headers:
-            if ':' in h:
-                k, v = h.split(':', 1)
-                s.headers[k.strip()] = v.strip()
-    return s
-
-def detect_scheme(target: str, config: ScanConfig) -> str:
-    """Detect if target responds to https or http. Defaults to http if both fail."""
-    sess = make_session(config)
-    for scheme in ("https", "http"):
-        try:
-            resp = sess.get(f"{scheme}://{target}", timeout=config.timeout,
-                           allow_redirects=False)
-            print(f"{Fore.GREEN}  ✓ Scheme detected: {scheme}")
-            if logger:
-                logger.info(f"Detected scheme for {target}: {scheme}")
-            return scheme
-        except requests.exceptions.ConnectionError as e:
-            if logger:
-                logger.debug(f"{scheme} connection failed for {target}: {e}")
-            continue
-        except requests.exceptions.Timeout as e:
-            if logger:
-                logger.debug(f"{scheme} timeout for {target}: {e}")
-            continue
-        except Exception as e:
-            if logger:
-                logger.debug(f"Error detecting {scheme} for {target}: {e}")
-            continue
-
-    if logger:
-        logger.warning(f"Could not detect scheme for {target}, defaulting to http")
-    return "http"
-
-def revalidate_session(cfg: ScanConfig, out: str) -> bool:
-    """Verify session is still authenticated if auth-check-url/text configured."""
-    if not cfg.auth_check_url or not cfg.auth_check_text:
-        return True
-
-    try:
-        sess = make_session(cfg)
-        r = sess.get(cfg.auth_check_url, timeout=cfg.timeout)
-
-        if cfg.auth_check_text in r.text:
-            if logger:
-                logger.info(f"Session authentication verified at {cfg.auth_check_url}")
-            return True
-
-        msg = f"Auth check failed — session may have expired!"
-        print(f"  {Fore.RED}⚠ {msg}")
-        _log(out, f"> ⚠️ {msg}")
-        if logger:
-            logger.warning(f"Auth check failed: expected text not found in {cfg.auth_check_url}")
-        return False
-
-    except requests.exceptions.Timeout as e:
-        msg = f"Auth check timeout at {cfg.auth_check_url}"
-        print(f"  {Fore.YELLOW}⚠ {msg}")
-        _log(out, f"> ⚠️ {msg}")
-        if logger:
-            logger.warning(f"Auth check timeout: {e}")
-        return False
-
-    except requests.exceptions.RequestException as e:
-        msg = f"Auth check network error: {e}"
-        print(f"  {Fore.YELLOW}⚠ {msg}")
-        _log(out, f"> ⚠️ {msg}")
-        if logger:
-            logger.error(f"Auth check failed with network error: {e}")
-        return False
-
-    except Exception as e:
-        msg = f"Auth check error: {type(e).__name__}: {str(e)[:80]}"
-        print(f"  {Fore.YELLOW}⚠ {msg}")
-        _log(out, f"> ⚠️ {msg}")
-        if logger:
-            logger.exception(f"Unexpected error in auth check")
-        return False
-
-# ═════════════════════════════════════════════════════════════════════════════
-# TOOL HELPERS
-# ═════════════════════════════════════════════════════════════════════════════
-
-_MISSING_TOOLS: Set[str] = set()
-_MISSING_TOOLS_LOCK = threading.Lock()
-
-def _tool_ok(name: str, output_file: str) -> bool:
-    """Check if a tool is available in PATH. Logs and tracks if missing."""
-    if shutil.which(name):
-        return True
-    with _MISSING_TOOLS_LOCK:
-        _MISSING_TOOLS.add(name)
-    msg = f"{name} not installed — skipping"
-    try:
-        print(f"  {Fore.YELLOW}⚠ {msg}")
-        _log(output_file, f"> ⚠️ {msg}")
-    except Exception as e:
-        if logger:
-            logger.warning(f"Failed to log tool check: {e}")
-    return False
-
-def _is_root() -> bool:
-    return os.geteuid() == 0
-
-def _sudo() -> List[str]:
-    return [] if _is_root() else ["sudo"]
-
-# ═════════════════════════════════════════════════════════════════════════════
-# INPUT HELPERS (imported from web_app.utils.helpers)
-# ═════════════════════════════════════════════════════════════════════════════
-
-# ═════════════════════════════════════════════════════════════════════════════
-# DIFF MODE (imported from web_app.utils.helpers)
-# ═════════════════════════════════════════════════════════════════════════════
+VERSION = "3.3.0"
 
 # ═════════════════════════════════════════════════════════════════════════════
 # CATCH-ALL DETECTION
@@ -4116,7 +3445,8 @@ Examples:
   web_app.py -t example.com --proxy http://127.0.0.1:8080 --oob-url xxx.oast.live
   web_app.py -t example.com --cookie "session=abc123" --auth-check-url https://example.com/profile --auth-check-text "Logout"
   web_app.py -t example.com --profile stealth
-  web_app.py -t example.com --profile aggressive --nuclei-severity high,critical
+  web_app.py -t example.com --profile full --nuclei-severity high,critical
+  web_app.py -t example.com --resume            # continue an interrupted scan
   web_app.py -t example.com --show-config
   web_app.py -iL targets.txt --auto --profile stealth
         """)
@@ -4135,20 +3465,28 @@ Examples:
     p.add_argument("--auto",                action="store_true",
                    help="Skip interactive prompts (run all phases non-interactively)")
     p.add_argument("--proxy",               help="Proxy URL (e.g. http://127.0.0.1:8080)")
-    p.add_argument("--user-agent",          default=DEFAULT_UA, help="Custom User-Agent")
-    p.add_argument("--timeout",             type=int, default=10, help="HTTP timeout (s)")
-    p.add_argument("--rate",                type=int, default=50, help="Per-phase thread/rate limit")
-    p.add_argument("--delay",               type=float, default=0.0, help="Inter-request delay (s)")
+    # Options that a config file can also set default to None here, so we can
+    # tell "not given" from "given the default value" (CLI > config > default).
+    p.add_argument("--user-agent",          help="Custom User-Agent")
+    p.add_argument("--timeout",             type=int, help=f"HTTP timeout in seconds (default: {DEFAULT_TIMEOUT})")
+    p.add_argument("--rate",                type=int, help="Per-phase thread/rate limit (default: 50)")
+    p.add_argument("--delay",               type=float,
+                   help="Minimum delay between requests in seconds, applied to "
+                        "WebRecon's own HTTP requests and ffuf (default: 0)")
     p.add_argument("--oob-url",             help="OOB callback host for XXE/SSRF (interactsh etc.)")
     p.add_argument("--scope-file",          help="Scope file: CIDRs (v4/v6) or domains, one per line")
-    p.add_argument("--full-ports",          action="store_true", help="Full port scan (-p-)")
+    p.add_argument("--full-ports",          action="store_true", default=None, help="Full port scan (-p-)")
     p.add_argument("--google-api-key",      help="Google Custom Search API key")
     p.add_argument("--google-cx",           help="Google Custom Search Engine ID")
     p.add_argument("--google-dork-count",   type=int, default=5, help="Number of dorks to run via API (default 5)")
     p.add_argument("--diff",                dest="diff_file", help="Previous findings JSON for diff mode")
-    p.add_argument("--resume",              action="store_true", help="Resume interrupted scan")
-    p.add_argument("--fresh",               action="store_true", help="Clear state and start fresh")
-    p.add_argument("--threads",             type=int, default=5, help="Parallel phase threads")
+    p.add_argument("--resume",              action="store_true",
+                   help="Resume an interrupted scan: skip phases already completed "
+                        "and keep the findings collected so far")
+    p.add_argument("--fresh",               action="store_true",
+                   help="Discard saved state and start from scratch (the default "
+                        "unless --resume is given)")
+    p.add_argument("--threads",             type=int, help="Parallel phase threads (default: 5)")
     p.add_argument("-v", "--verbose",       action="store_true", help="Show tool stderr")
     # Auth
     p.add_argument("--cookie",              help="Session cookie(s): 'name=val; name2=val2'")
@@ -4158,7 +3496,7 @@ Examples:
     p.add_argument("--auth-check-text",     help="Text expected in auth-check-url response")
     # Integrations
     p.add_argument("--webhook-url",         help="Discord/Slack webhook for HIGH+ findings")
-    p.add_argument("--webhook-threshold",   default="HIGH",
+    p.add_argument("--webhook-threshold",
                    choices=["INFO","LOW","MEDIUM","HIGH","CRITICAL"],
                    help="Minimum severity to notify webhook (default HIGH)")
     p.add_argument("--pentestdb-url",       help="PentestDB instance to POST findings to")
@@ -4172,11 +3510,25 @@ Examples:
     p.add_argument("--nuclei-severity",     default="medium,high,critical",
                    help="Nuclei severity filter (default: medium,high,critical)")
     p.add_argument("--no-html",             action="store_true", help="Skip HTML report generation")
-    p.add_argument("--whatweb-timeout",      type=int, default=120,
+    p.add_argument("--whatweb-timeout",      type=int,
                    help="WhatWeb timeout in seconds (default: 120)")
-    p.add_argument("--arjun-timeout",        type=int, default=1200,
+    p.add_argument("--arjun-timeout",        type=int,
                    help="Arjun timeout in seconds (default: 1200)")
-    return p.parse_args()
+    args = p.parse_args()
+
+    for name, minimum in (("timeout", 1), ("rate", 1), ("threads", 1),
+                          ("google_dork_count", 0), ("whatweb_timeout", 1),
+                          ("arjun_timeout", 1)):
+        val = getattr(args, name)
+        if val is not None and val < minimum:
+            p.error(f"--{name.replace('_', '-')} must be at least {minimum}")
+    if args.delay is not None and args.delay < 0:
+        p.error("--delay cannot be negative")
+    if args.resume and args.fresh:
+        p.error("--resume and --fresh cannot be used together")
+    if args.target and args.target_list:
+        p.error("use either -t/--target or -iL/--target-list, not both")
+    return args
 
 
 def _apply_profile(args, cfg: ScanConfig) -> ScanConfig:
@@ -4202,19 +3554,91 @@ def _target_prefix(base: str, target: str, batch: bool) -> str:
 def _reset_scan_state():
     """Clear all shared, scan-scoped globals between batch targets (in place,
     so existing references in the phase functions keep working)."""
-    with _findings_lock:
-        _findings.clear()
-        _finding_keys.clear()
+    clear_findings()
     with _MISSING_TOOLS_LOCK:
         _MISSING_TOOLS.clear()
     with DISCOVERED._lock:
         DISCOVERED.urls.clear()
         DISCOVERED.params.clear()
         DISCOVERED.endpoints.clear()
-    with RateLimitedSession._lock:
-        RateLimitedSession._consecutive_429   = 0
-        RateLimitedSession._backoff_until     = 0.0
-        RateLimitedSession._announced_backoff = False
+    RateLimitedSession.reset()
+    _FAILED_PHASES.clear()
+
+
+# Phases that raised during the current target's scan: (name, error text).
+_FAILED_PHASES: List[Tuple[str, str]] = []
+
+
+def _phase_failed(name: str, exc: BaseException, out: str):
+    """Record a phase failure without stopping the scan."""
+    err = f"{type(exc).__name__}: {str(exc)[:200]}"
+    _FAILED_PHASES.append((name, err))
+    print(f"  {Fore.RED}✗ {name} failed — {err}")
+    logger.debug(f"Phase {name} failed", exc_info=exc)
+    try:
+        _log(out, f"\n> ⚠️ Phase `{name}` failed and was skipped: {err}")
+    except OSError:
+        pass
+
+
+def _discovered_path(out: str) -> str:
+    """<prefix>.md → <prefix>.discovered.json"""
+    return os.path.splitext(out)[0] + ".discovered.json"
+
+
+def _run_phase(out: str, fn, *args):
+    """Run one phase. An error in it is recorded and the scan carries on
+    with the next phase (previously one unhandled timeout ended the scan)."""
+    try:
+        return fn(*args)
+    except Exception as e:           # KeyboardInterrupt/SystemExit pass through
+        _phase_failed(fn.__name__.replace("phase_", "", 1), e, out)
+        return None
+    finally:
+        _save_discovered(_discovered_path(out))
+
+
+def _run_parallel(max_workers: int, out: str, jobs: Dict[str, tuple]):
+    """Run phases concurrently. jobs maps a label to (fn, *args)."""
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(job[0], *job[1:]): label for label, job in jobs.items()}
+        for fut in as_completed(futs):
+            try:
+                fut.result()
+            except Exception as e:
+                _phase_failed(futs[fut], e, out)
+    _save_discovered(_discovered_path(out))
+
+
+def _save_discovered(path: str):
+    """Persist crawled URLs/params so a resumed scan still has them."""
+    with DISCOVERED._lock:
+        data = {"urls": sorted(DISCOVERED.urls),
+                "params": sorted(DISCOVERED.params),
+                "endpoints": sorted(DISCOVERED.endpoints)}
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.debug(f"Could not save discovery state: {e}")
+
+
+def _load_discovered(path: str) -> int:
+    """Reload discovery state saved by an earlier run. Returns URL count."""
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    with DISCOVERED._lock:
+        DISCOVERED.urls.update(u for u in data.get("urls", []) if isinstance(u, str))
+        DISCOVERED.params.update(x for x in data.get("params", []) if isinstance(x, str))
+        DISCOVERED.endpoints.update(e for e in data.get("endpoints", []) if isinstance(e, str))
+        return len(DISCOVERED.urls)
 
 
 def _print_batch_summary(results, batch_start):
@@ -4247,7 +3671,7 @@ def _load_targets(args) -> List[str]:
         if not os.path.exists(args.target_list):
             print(f"{Fore.RED}  [!] Target list not found: {args.target_list}"); sys.exit(1)
         out = []
-        with open(args.target_list) as fh:
+        with open(args.target_list, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 line = line.split('#', 1)[0].strip()  # strip inline comments
                 if line:
@@ -4255,7 +3679,11 @@ def _load_targets(args) -> List[str]:
         if not out:
             print(f"{Fore.RED}  [!] Target list is empty: {args.target_list}"); sys.exit(1)
         return out
-    raw = args.target or input(f"{Fore.CYAN}  Target (domain or IP): ").strip()
+    raw = args.target
+    if not raw:
+        if args.auto or not sys.stdin.isatty():
+            print(f"{Fore.RED}  [!] No target given. Use -t <target> or -iL <file>."); sys.exit(1)
+        raw = input(f"{Fore.CYAN}  Target (domain or IP): ").strip()
     return [raw]
 
 
@@ -4268,19 +3696,26 @@ def main():
     logger.info(f"WebRecon v{VERSION} starting")
 
     # Initialize config manager
+    cfg_mgr = None
+    if args.config_file and not (HAS_CONFIG and HAS_YAML):
+        # Asked for a config file we cannot read: stop rather than quietly
+        # scanning with different settings than the user intended.
+        print(f"{Fore.RED}  [!] -C/--config needs PyYAML: pip install PyYAML")
+        sys.exit(1)
     if HAS_CONFIG:
         try:
             cfg_mgr = ConfigManager(explicit_config=args.config_file, verbose=args.verbose)
             validate_config(cfg_mgr)
-            if args.verbose:
-                logger.debug("Configuration loaded successfully")
+            logger.debug("Configuration loaded successfully")
+        except FileNotFoundError as e:
+            print(f"{Fore.RED}  [!] {e}")
+            sys.exit(1)
         except Exception as e:
+            if args.config_file:
+                print(f"{Fore.RED}  [!] Could not load config {args.config_file}: {e}")
+                sys.exit(1)
             logger.error(f"Failed to initialize config: {e}")
             cfg_mgr = None
-    else:
-        if args.config_file:
-            print(f"{Fore.YELLOW}  ⚠ Config file support requires PyYAML. Install with: pip install PyYAML")
-        cfg_mgr = None
 
     # Show config and exit if requested
     if args.show_config:
@@ -4295,7 +3730,15 @@ def main():
     print(f"{Fore.MAGENTA}  WebRecon v{VERSION}")
     print(f"{Fore.MAGENTA}{'═'*60}\n")
 
-    scope = ScopeChecker(args.scope_file)
+    try:
+        scope = ScopeChecker(args.scope_file)
+    except OSError as e:
+        print(f"{Fore.RED}  [!] {e}")
+        sys.exit(1)
+    if scope.enabled and not (scope.domains or scope.cidrs):
+        print(f"{Fore.RED}  [!] Scope file {args.scope_file} has no entries — "
+              f"every target would be out of scope.")
+        sys.exit(1)
 
     # Resolve, validate, sanitise and scope-check every target up front;
     # invalid / out-of-scope entries are skipped (not fatal) in batch mode.
@@ -4326,6 +3769,7 @@ def main():
 
     batch_start = datetime.now()
     results = []
+    interrupted = False
     for idx, (t, tt) in enumerate(work, 1):
         if batch:
             print(f"\n{Fore.MAGENTA}{'━'*60}")
@@ -4339,6 +3783,7 @@ def main():
             print(f"\n{Fore.YELLOW}  Batch interrupted — stopping after {idx} target(s). "
                   f"Re-run with --resume to continue this target.")
             results.append((t, prefix, Counter(f.severity for f in _findings)))
+            interrupted = True
             break
         except SystemExit:
             raise
@@ -4348,6 +3793,8 @@ def main():
 
     if batch:
         _print_batch_summary(results, batch_start)
+    if interrupted:
+        sys.exit(130)
 
 
 def run_single_target(args, target, tt, scope, output_prefix, cfg_mgr=None):
@@ -4370,29 +3817,47 @@ def run_single_target(args, target, tt, scope, output_prefix, cfg_mgr=None):
     # state never bleed from one batch target into the next.
     _reset_scan_state()
 
-    state = ScanState(state_f, target)
-    if args.fresh:
-        state.clear()
-        print(f"{Fore.YELLOW}  [FRESH] State cleared.")
+    discovered_f = _discovered_path(out)
 
-    # Get config values with precedence: config file > CLI args > defaults
+    # Completed phases are only skipped when --resume is given. Previously a
+    # leftover state file made a plain re-run skip every phase while still
+    # overwriting the report, leaving an empty report behind.
+    had_state = os.path.exists(state_f)
+    state = ScanState(state_f, target, resume=args.resume)
+    if args.resume:
+        restored = restore_findings(load_findings(findings))
+        urls = _load_discovered(discovered_f)
+        if restored or urls:
+            print(f"{Fore.YELLOW}  [RESUME] Restored {restored} finding(s) and "
+                  f"{urls} discovered URL(s) from the previous run.")
+    elif had_state:
+        print(f"{Fore.YELLOW}  [FRESH] Previous scan state discarded "
+              f"(use --resume to continue an interrupted scan).")
+
     def get_cfg(cli_val, cfg_key, default):
-        """Get config value: CLI > config file > default"""
-        if cli_val is not None and cli_val != default:
-            return cli_val  # CLI arg was explicitly set
+        """Resolve one setting: CLI argument > config file > built-in default."""
+        if cli_val is not None:
+            return cli_val
         if cfg_mgr:
             cfg_val = cfg_mgr.get(cfg_key)
             if cfg_val is not None:
                 return cfg_val
-        return cli_val if cli_val is not None else default
+        return default
+
+    proxy      = get_cfg(args.proxy, "scanning.proxy", None)
+    user_agent = get_cfg(args.user_agent, "scanning.user_agent", DEFAULT_UA)
+    timeout    = get_cfg(args.timeout, "scanning.timeout", DEFAULT_TIMEOUT)
+    delay      = get_cfg(args.delay, "scanning.delay", 0.0)
+    threshold  = str(get_cfg(args.webhook_threshold,
+                             "integrations.webhook_threshold", "HIGH")).upper()
+    if threshold not in Severity.__members__:
+        threshold = "HIGH"
 
     # Build initial config so detect_scheme uses the auth/proxy settings
     cfg_stub = ScanConfig(
         target=target, target_type=tt, base_url=f"http://{target}",
         output_prefix=output_prefix,
-        proxy=args.proxy or (cfg_mgr.get("integrations.proxy") if cfg_mgr else None),
-        user_agent=get_cfg(args.user_agent, "scanning.user_agent", DEFAULT_UA),
-        timeout=get_cfg(args.timeout, "scanning.timeout", 10),
+        proxy=proxy, user_agent=user_agent, timeout=timeout,
         cookie=args.cookie,
         extra_headers=args.headers or [],
     )
@@ -4404,14 +3869,14 @@ def run_single_target(args, target, tt, scope, output_prefix, cfg_mgr=None):
         target=target, target_type=tt,
         base_url=f"{scheme}://{target}",
         output_prefix=output_prefix,
-        proxy=get_cfg(args.proxy, "scanning.proxy", None),
-        user_agent=get_cfg(args.user_agent, "scanning.user_agent", DEFAULT_UA),
-        timeout=get_cfg(args.timeout, "scanning.timeout", 10),
+        proxy=proxy,
+        user_agent=user_agent,
+        timeout=timeout,
         oob_url=args.oob_url,
         scope_file=args.scope_file,
         auto=args.auto,
         rate=get_cfg(args.rate, "scanning.rate", 50),
-        delay=get_cfg(args.delay, "scanning.delay", 0.0),
+        delay=delay,
         full_ports=get_cfg(args.full_ports, "scanning.full_ports", False),
         google_api_key=args.google_api_key,
         google_cx=args.google_cx,
@@ -4423,10 +3888,10 @@ def run_single_target(args, target, tt, scope, output_prefix, cfg_mgr=None):
         extra_headers=args.headers or [],
         auth_check_url=args.auth_check_url,
         auth_check_text=args.auth_check_text,
-        webhook_url=args.webhook_url or (cfg_mgr.get("integrations.webhook_url") if cfg_mgr else None),
-        webhook_threshold=Severity[args.webhook_threshold],
-        pentestdb_url=args.pentestdb_url or (cfg_mgr.get("integrations.pentestdb_url") if cfg_mgr else None),
-        pentestdb_token=args.pentestdb_token or (cfg_mgr.get("integrations.pentestdb_token") if cfg_mgr else None),
+        webhook_url=get_cfg(args.webhook_url, "integrations.webhook_url", None),
+        webhook_threshold=Severity[threshold],
+        pentestdb_url=get_cfg(args.pentestdb_url, "integrations.pentestdb_url", None),
+        pentestdb_token=get_cfg(args.pentestdb_token, "integrations.pentestdb_token", None),
         profile=ScanProfile(args.profile),
         no_intrusive=args.no_intrusive,
         nuclei_severity=args.nuclei_severity,
@@ -4435,6 +3900,9 @@ def run_single_target(args, target, tt, scope, output_prefix, cfg_mgr=None):
         arjun_timeout=get_cfg(args.arjun_timeout, "tools.arjun_timeout", 1200),
     )
     cfg = _apply_profile(args, cfg)
+    # Throttle WebRecon's own requests too (--delay / stealth profile);
+    # until now the delay only reached ffuf.
+    RateLimitedSession.set_delay(cfg.delay)
 
     start = datetime.now()
 
@@ -4455,11 +3923,12 @@ def run_single_target(args, target, tt, scope, output_prefix, cfg_mgr=None):
     print(f"{Fore.CYAN}  Profile:  {cfg.profile.value}")
     print(f"{Fore.CYAN}  Output:   {out}")
     if cfg.proxy:        print(f"{Fore.CYAN}  Proxy:    {cfg.proxy}")
+    if cfg.delay:        print(f"{Fore.CYAN}  Delay:    {cfg.delay}s between requests")
     if cfg.oob_url:      print(f"{Fore.CYAN}  OOB:      {cfg.oob_url}")
     if cfg.cookie:       print(f"{Fore.CYAN}  Auth:     cookie provided")
     if cfg.webhook_url:  print(f"{Fore.CYAN}  Webhook:  configured (≥{cfg.webhook_threshold.value})")
     if cfg.pentestdb_url:print(f"{Fore.CYAN}  PentestDB:{cfg.pentestdb_url}")
-    if not _is_root():
+    if not _is_root() and cfg.profile != ScanProfile.RECON:
         print(f"\n{Fore.YELLOW}  ⚠ Not root — nmap OS detection will use sudo.")
 
     # Verify initial session if auth configured
@@ -4479,108 +3948,100 @@ def run_single_target(args, target, tt, scope, output_prefix, cfg_mgr=None):
     detected_tech: Dict = {}
     interrupted = False
 
+    def run(fn, *a):
+        return _run_phase(out, fn, *a)
+
+    def auth_still_valid():
+        """Warn mid-scan if an authenticated session has expired, so later
+        phases aren't silently testing the logged-out application."""
+        if cfg.auth_check_url:
+            revalidate_session(cfg, out)
+
     try:
         # ── Phase 1: Passive ──────────────────────────────────────────────
         print(f"\n{Fore.MAGENTA}[ PHASE 1 — PASSIVE RECONNAISSANCE ]")
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            futs = {
-                pool.submit(phase_passive_dns, target, tt, cfg, out, state, scope): "dns",
-                pool.submit(phase_cert_transparency, target, tt, cfg, out, state):  "crt.sh",
-                pool.submit(phase_wayback, target, cfg, out, state):                "wayback",
-                pool.submit(phase_google_dorks, target, cfg, out, state):           "dorks",
-                pool.submit(phase_dns_security, target, tt, cfg, out, state):       "dns_sec",
-            }
-            for fut in as_completed(futs):
-                try: fut.result()
-                except Exception as e: print(f"  {Fore.RED}✗ {futs[fut]}: {e}")
+        _run_parallel(5, out, {
+            "dns":     (phase_passive_dns, target, tt, cfg, out, state, scope),
+            "crt.sh":  (phase_cert_transparency, target, tt, cfg, out, state),
+            "wayback": (phase_wayback, target, cfg, out, state),
+            "dorks":   (phase_google_dorks, target, cfg, out, state),
+            "dns_sec": (phase_dns_security, target, tt, cfg, out, state),
+        })
 
-        phase_email_harvest(target, tt, cfg, out, state)
-        phase_subdomain_enum(target, tt, cfg, out, state, scope)
-        phase_favicon_hash(target, cfg, out, state)
+        run(phase_email_harvest, target, tt, cfg, out, state)
+        run(phase_subdomain_enum, target, tt, cfg, out, state, scope)
+        run(phase_favicon_hash, target, cfg, out, state)
 
         if is_recon_only:
             print(f"\n{Fore.YELLOW}[ Profile=recon → skipping active/vuln phases ]")
         else:
             # ── Phase 2: Active ───────────────────────────────────────────
             print(f"\n{Fore.MAGENTA}[ PHASE 2 — ACTIVE RECONNAISSANCE ]")
-            phase_port_scan(target, cfg, out, state)
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futs = {
-                    pool.submit(phase_waf_cdn, target, cfg, out, state):    "waf",
-                    pool.submit(phase_vhost_fuzz, target, cfg, out, state): "vhost",
-                }
-                for fut in as_completed(futs):
-                    try: fut.result()
-                    except Exception as e: print(f"  {Fore.RED}✗ {futs[fut]}: {e}")
+            run(phase_port_scan, target, cfg, out, state)
+            _run_parallel(2, out, {
+                "waf":   (phase_waf_cdn, target, cfg, out, state),
+                "vhost": (phase_vhost_fuzz, target, cfg, out, state),
+            })
 
             # ── Phase 3: Technology & Content ─────────────────────────────
             print(f"\n{Fore.MAGENTA}[ PHASE 3 — TECHNOLOGY & CONTENT DISCOVERY ]")
-            detected_tech = phase_tech_detection(target, cfg, out, state)
-            phase_tech_playbooks(target, cfg, out, state, detected_tech)
-            phase_robots_sitemap(target, tt, cfg, out, state)
-            phase_crawler(target, cfg, out, state)
-            phase_api_schema(target, cfg, out, state)
-            phase_source_exposure(target, cfg, out, state)
-            phase_content_discovery(target, cfg, out, state)
-            phase_param_discovery(target, cfg, out, state)
+            auth_still_valid()
+            detected_tech = run(phase_tech_detection, target, cfg, out, state) or {}
+            run(phase_tech_playbooks, target, cfg, out, state, detected_tech)
+            run(phase_robots_sitemap, target, tt, cfg, out, state)
+            run(phase_crawler, target, cfg, out, state)
+            run(phase_api_schema, target, cfg, out, state)
+            run(phase_source_exposure, target, cfg, out, state)
+            run(phase_content_discovery, target, cfg, out, state)
+            run(phase_param_discovery, target, cfg, out, state)
 
             # ── Phase 4: HTTP Analysis ─────────────────────────────────────
             print(f"\n{Fore.MAGENTA}[ PHASE 4 — HTTP ANALYSIS ]")
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                futs = {
-                    pool.submit(phase_header_analysis, target, cfg, out, state): "headers",
-                    pool.submit(phase_cors, target, cfg, out, state):             "cors",
-                    pool.submit(phase_oauth_oidc, target, cfg, out, state):       "oidc",
-                    pool.submit(phase_csp_analysis, target, cfg, out, state):     "csp",
-                }
-                for fut in as_completed(futs):
-                    try: fut.result()
-                    except Exception as e: print(f"  {Fore.RED}✗ {futs[fut]}: {e}")
+            auth_still_valid()
+            _run_parallel(4, out, {
+                "headers": (phase_header_analysis, target, cfg, out, state),
+                "cors":    (phase_cors, target, cfg, out, state),
+                "oidc":    (phase_oauth_oidc, target, cfg, out, state),
+                "csp":     (phase_csp_analysis, target, cfg, out, state),
+            })
 
-            phase_host_header(target, cfg, out, state)
-            phase_crlf(target, cfg, out, state)
-            phase_csrf(target, cfg, out, state)
-            phase_jwt_analysis(target, cfg, out, state)
-            phase_http_methods(target, cfg, out, state)
-            phase_403_bypass(target, cfg, out, state)
+            run(phase_host_header, target, cfg, out, state)
+            run(phase_crlf, target, cfg, out, state)
+            run(phase_csrf, target, cfg, out, state)
+            run(phase_jwt_analysis, target, cfg, out, state)
+            run(phase_http_methods, target, cfg, out, state)
+            run(phase_403_bypass, target, cfg, out, state)
 
             if is_full:
                 # ── Phase 5: Vulnerability Scanning ─────────────────────────
                 print(f"\n{Fore.MAGENTA}[ PHASE 5 — VULNERABILITY SCANNING ]")
-                phase_ssl_tls(target, cfg, out, state)
-                phase_nikto(target, cfg, out, state)
-                phase_nuclei(target, cfg, out, state)
-                with ThreadPoolExecutor(max_workers=6) as pool:
-                    futs = {
-                        pool.submit(phase_js_analysis, target, cfg, out, state):         "js",
-                        pool.submit(phase_graphql, target, cfg, out, state):             "graphql",
-                        pool.submit(phase_path_traversal, target, cfg, out, state):      "lfi",
-                        pool.submit(phase_open_redirect, target, cfg, out, state):       "redirect",
-                        pool.submit(phase_reflection_xss, target, cfg, out, state):      "xss",
-                        pool.submit(phase_sqli, target, cfg, out, state):                "sqli",
-                        pool.submit(phase_websocket, target, cfg, out, state):           "websocket",
-                        pool.submit(phase_prototype_pollution, target, cfg, out, state): "protopollution",
-                    }
-                    for fut in as_completed(futs):
-                        try: fut.result()
-                        except Exception as e: print(f"  {Fore.RED}✗ {futs[fut]}: {e}")
+                auth_still_valid()
+                run(phase_ssl_tls, target, cfg, out, state)
+                run(phase_nikto, target, cfg, out, state)
+                run(phase_nuclei, target, cfg, out, state)
+                _run_parallel(6, out, {
+                    "js":             (phase_js_analysis, target, cfg, out, state),
+                    "graphql":        (phase_graphql, target, cfg, out, state),
+                    "lfi":            (phase_path_traversal, target, cfg, out, state),
+                    "redirect":       (phase_open_redirect, target, cfg, out, state),
+                    "xss":            (phase_reflection_xss, target, cfg, out, state),
+                    "sqli":           (phase_sqli, target, cfg, out, state),
+                    "websocket":      (phase_websocket, target, cfg, out, state),
+                    "protopollution": (phase_prototype_pollution, target, cfg, out, state),
+                })
 
-                phase_ssrf(target, cfg, out, state)
-                phase_ssti(target, cfg, out, state)
-                phase_xxe(target, cfg, out, state)
-                phase_default_creds(target, cfg, out, state)
-                phase_request_smuggling(target, cfg, out, state)
+                run(phase_ssrf, target, cfg, out, state)
+                run(phase_ssti, target, cfg, out, state)
+                run(phase_xxe, target, cfg, out, state)
+                run(phase_default_creds, target, cfg, out, state)
+                run(phase_request_smuggling, target, cfg, out, state)
 
                 # ── Phase 6: Infrastructure ──────────────────────────────────
                 print(f"\n{Fore.MAGENTA}[ PHASE 6 — INFRASTRUCTURE ]")
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    futs = {
-                        pool.submit(phase_cloud_buckets, target, cfg, out, state): "buckets",
-                        pool.submit(phase_screenshots, target, cfg, out, state):   "screenshots",
-                    }
-                    for fut in as_completed(futs):
-                        try: fut.result()
-                        except Exception as e: print(f"  {Fore.RED}✗ {futs[fut]}: {e}")
+                _run_parallel(2, out, {
+                    "buckets":     (phase_cloud_buckets, target, cfg, out, state),
+                    "screenshots": (phase_screenshots, target, cfg, out, state),
+                })
 
     except KeyboardInterrupt:
         interrupted = True
@@ -4611,7 +4072,11 @@ def run_single_target(args, target, tt, scope, output_prefix, cfg_mgr=None):
             traceback.print_exc()
 
     finally:
-        save_findings(_findings, findings)
+        _save_discovered(discovered_f)
+        try:
+            save_findings(_findings, findings)
+        except OSError as e:
+            print(f"{Fore.RED}  [!] Could not write {findings}: {e}")
         write_summary(cfg, out, _findings, start)
 
         if cfg.html_report:
@@ -4622,8 +4087,21 @@ def run_single_target(args, target, tt, scope, output_prefix, cfg_mgr=None):
                 print(f"{Fore.YELLOW}  ⚠ HTML report failed: {e}")
 
         counts = Counter(f.severity for f in _findings)
+        failed = list(_FAILED_PHASES)
+        if failed:
+            _log(out, "\n\n## Phases That Failed\n\n"
+                      "These phases raised an error and produced no results — "
+                      "coverage is incomplete for them:\n\n" +
+                      "\n".join(f"- **{n}** — {err}" for n, err in failed))
+
         print(f"\n{Fore.MAGENTA}{'═'*60}")
-        print(f"{Fore.GREEN}  Scan complete!")
+        if interrupted:
+            print(f"{Fore.YELLOW}  Scan interrupted — partial results saved.")
+        elif failed:
+            print(f"{Fore.YELLOW}  Scan finished with {len(failed)} failed phase(s): "
+                  f"{', '.join(n for n, _ in failed)}")
+        else:
+            print(f"{Fore.GREEN}  Scan complete!")
         print(f"  {Fore.MAGENTA}{counts.get(Severity.CRITICAL,0)} CRIT  "
               f"{Fore.RED}{counts.get(Severity.HIGH,0)} HIGH  "
               f"{Fore.YELLOW}{counts.get(Severity.MEDIUM,0)} MED  "

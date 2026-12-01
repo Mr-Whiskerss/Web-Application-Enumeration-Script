@@ -15,6 +15,7 @@ import json
 import threading
 import subprocess
 import logging
+from enum import Enum
 from typing import List, Tuple
 from dataclasses import asdict
 
@@ -94,6 +95,10 @@ def _log_finding_to_report(f, output_file: str):
 # FINDINGS PERSISTENCE
 # ═════════════════════════════════════════════════════════════════════════════
 
+def _json_default(o):
+    """Serialise Enums by value (works for plain Enum as well as str-Enum)."""
+    return o.value if isinstance(o, Enum) else str(o)
+
 def save_findings(findings: List, path: str):
     """Persist findings to a JSON file.
 
@@ -102,7 +107,7 @@ def save_findings(findings: List, path: str):
         path: Output JSON file path.
     """
     with open(path, 'w') as fh:
-        json.dump([asdict(f) for f in findings], fh, indent=2, default=str)
+        json.dump([asdict(f) for f in findings], fh, indent=2, default=_json_default)
 
 # ═════════════════════════════════════════════════════════════════════════════
 # SUBPROCESS EXECUTION WITH LOGGING

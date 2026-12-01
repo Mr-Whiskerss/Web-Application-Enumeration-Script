@@ -191,15 +191,14 @@ class TestScopeChecker:
     def test_scope_checker_dns_resolution(self, sample_scope_file):
         """Test DNS resolution for IP-based scope validation."""
         checker = ScopeChecker(sample_scope_file)
-        # This would require mocking socket.gethostbyname
-        with patch('socket.gethostbyname') as mock_gethostbyname:
-            mock_gethostbyname.return_value = "192.168.1.10"
+        with patch('socket.getaddrinfo') as mock_gethostbyname:
+            mock_gethostbyname.return_value = [(2, 1, 6, "", ("192.168.1.10", 0))]
             assert checker.check("internal-host.local") is True
 
     def test_scope_checker_invalid_domain(self, sample_scope_file):
         """Test checking invalid domain returns False."""
         checker = ScopeChecker(sample_scope_file)
-        with patch('socket.gethostbyname') as mock_gethostbyname:
+        with patch('socket.getaddrinfo') as mock_gethostbyname:
             mock_gethostbyname.side_effect = OSError("DNS resolution failed")
             assert checker.check("unknown.invalid") is False
 

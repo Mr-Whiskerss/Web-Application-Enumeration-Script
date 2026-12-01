@@ -9,6 +9,7 @@ Handles:
 - PentestDB integration
 """
 
+import os
 import json
 import logging
 import hashlib
@@ -62,13 +63,17 @@ _SEV_ORDER = {
 }
 
 
-def add_finding(f: Finding, output_file: str, cfg: Optional = None):
-    """Add a finding to the global store, suppressing duplicates."""
-    # Dedup on (title | severity | evidence-hash)
-    key = (
+def _dedup_key(f: Finding) -> str:
+    """Dedup on (title | severity | evidence-hash)."""
+    return (
         f"{f.title}|{f.severity.value}|"
         f"{hashlib.md5((f.evidence or '').encode()).hexdigest()}"
     )
+
+
+def add_finding(f: Finding, output_file: str, cfg: Optional = None):
+    """Add a finding to the global store, suppressing duplicates."""
+    key = _dedup_key(f)
     with _findings_lock:
         if key in _finding_keys:
             return
@@ -83,10 +88,7 @@ def add_finding(f: Finding, output_file: str, cfg: Optional = None):
         Severity.CRITICAL: Fore.MAGENTA,
     }.get(f.severity, Fore.WHITE)
 
-    try:
-        print(f"  {color}[{f.severity.value}] {f.title}")
-    except:
-        print(f"  [{f.severity.value}] {f.title}")
+    print(f"  {color}[{f.severity.value}] {f.title}")
 
     _log_finding_to_report(f, output_file)
 
@@ -97,20 +99,14 @@ def add_finding(f: Finding, output_file: str, cfg: Optional = None):
                 webhook_notify(f, cfg)
         except Exception as e:
             if cfg.verbose:
-                try:
-                    print(f"  {Fore.YELLOW}⚠ webhook: {e}")
-                except:
-                    print(f"  ⚠ webhook: {e}")
+                print(f"  {Fore.YELLOW}⚠ webhook: {e}")
 
         try:
             if cfg.pentestdb_url:
                 pentestdb_push(f, cfg)
         except Exception as e:
             if cfg.verbose:
-                try:
-                    print(f"  {Fore.YELLOW}⚠ pentestdb: {e}")
-                except:
-                    print(f"  ⚠ pentestdb: {e}")
+                print(f"  {Fore.YELLOW}⚠ pentestdb: {e}")
 
 
 def _log_finding_to_report(f: Finding, output_file: str):
@@ -137,11 +133,13 @@ def _log_finding_to_report(f: Finding, output_file: str):
 
 
 def _log_to_file(output_file: str, msg: str):
-    """Append message to output file (thread-safe)."""
-    log_lock = threading.Lock()
-    with log_lock:
-        with open(output_file, "a") as fh:
-            fh.write(msg + "\n")
+    """Append message to output file (thread-safe).
+
+    Shares the report lock with the rest of the tool so findings and tool
+    output written from different threads never interleave.
+    """
+    from web_app.utils.output import _log
+    _log(output_file, msg)
 
 
 def webhook_notify(f: Finding, cfg):
@@ -246,9 +244,55 @@ def pentestdb_push(f: Finding, cfg):
 
 
 def save_findings(findings: List[Finding], path: str):
-    """Save findings to JSON file."""
-    with open(path, "w") as fh:
-        json.dump([asdict(f) for f in findings], fh, indent=2, default=str)
+    """Save findings to JSON file (atomically, so a crash can't truncate it)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump([asdict(f) for f in findings], fh, indent=2,
+                  default=lambda o: o.value if isinstance(o, Enum) else str(o))
+    os.replace(tmp, path)
+
+
+def load_findings(path: str) -> List[Finding]:
+    """Read findings back from a findings JSON file.
+
+    Returns an empty list if the file is missing or unreadable; entries that
+    don't look like findings are skipped.
+    """
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path) as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError) as e:
+        logger.warning(f"Could not read previous findings from {path}: {e}")
+        return []
+
+    known = {fld for fld in Finding.__dataclass_fields__}
+    out: List[Finding] = []
+    for item in raw if isinstance(raw, list) else []:
+        try:
+            data = {k: v for k, v in item.items() if k in known}
+            data["severity"] = Severity(str(data["severity"]).split(".")[-1])
+            out.append(Finding(**data))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def restore_findings(findings: List[Finding]) -> int:
+    """Seed the store with findings from an earlier run (used by --resume).
+
+    Nothing is printed, re-logged or re-notified. Returns how many were added.
+    """
+    added = 0
+    with _findings_lock:
+        for f in findings:
+            key = _dedup_key(f)
+            if key not in _finding_keys:
+                _finding_keys.add(key)
+                _findings.append(f)
+                added += 1
+    return added
 
 
 def get_findings() -> List[Finding]:
@@ -259,7 +303,6 @@ def get_findings() -> List[Finding]:
 
 def clear_findings():
     """Clear all findings (used when switching targets in batch mode)."""
-    global _findings, _finding_keys
     with _findings_lock:
         _findings.clear()
         _finding_keys.clear()

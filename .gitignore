@@ -31,4 +31,15 @@ htmlcov/
 # Output files
 *.log
 *.txt
+!requirements*.txt
 reports/
+
+# Scan output (default "webrecon" prefix)
+webrecon*.md
+webrecon*.json
+webrecon*.html
+*.state.json
+*.state.json.tmp
+*.findings.json
+*.discovered.json
+*.report.html

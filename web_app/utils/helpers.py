@@ -8,6 +8,7 @@ and other general helper functions that don't fit into specific categories.
 import os
 import re
 import json
+import ipaddress
 from typing import Optional, List, Dict
 from urllib.parse import urlparse
 from dataclasses import asdict
@@ -30,22 +31,24 @@ def normalise(raw: str) -> str:
         return urlparse(raw).netloc
     return raw.rstrip('/')
 
+_DOMAIN_RE = re.compile(
+    r'^(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$')
+
+
 def validate(target: str) -> Optional[str]:
-    """Validate target is valid IPv4, IPv6, domain, or domain:port format.
-    Returns TargetType.IP or TargetType.DOMAIN if valid, None otherwise."""
+    """Validate target is an IPv4 address or domain, optionally with :port.
+    Returns "ip" or "domain" if valid, None otherwise."""
+    host, sep, port = target.partition(':')
+    if sep and not (port.isdigit() and len(port) <= 5 and 1 <= int(port) <= 65535):
+        return None
     # IPv4 check
-    if re.match(r'^(\d{1,3}\.){3}\d{1,3}$', target):
+    if re.match(r'^(\d{1,3}\.){3}\d{1,3}$', host):
         try:
-            import ipaddress
-            ipaddress.IPv4Address(target)
+            ipaddress.IPv4Address(host)
             return "ip"
         except ValueError:
             return None
-    # Domain check (with or without port)
-    if re.match(r'^(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$', target):
-        return "domain"
-    # Allow host:port
-    if re.match(r'^(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}:\d{1,5}$', target):
+    if _DOMAIN_RE.match(host):
         return "domain"
     return None
 
@@ -74,7 +77,8 @@ def diff_findings(current: List, prev_file: str) -> Dict:
     if not os.path.exists(prev_file):
         return {}
     try:
-        prev = {f['title'] for f in json.load(open(prev_file))}
+        with open(prev_file) as fh:
+            prev = {f['title'] for f in json.load(fh)}
         curr = {f.title for f in current}
         return {
             "new":       [asdict(f) for f in current if f.title not in prev],

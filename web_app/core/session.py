@@ -9,96 +9,86 @@ import logging
 import requests
 import threading
 from email.utils import parsedate_to_datetime
-from typing import Optional
+
+from .exceptions import NetworkError
+from web_app.utils.output import _log
 
 logger = logging.getLogger("webrecon")
 
-# Will get Fore and NetworkError from parent on import
-Fore = None
-NetworkError = None
+try:
+    from colorama import Fore
+except ImportError:
+    class Fore:
+        RED = GREEN = YELLOW = BLUE = CYAN = MAGENTA = WHITE = ""
+
+# Longest we will ever sleep on a server-requested or computed backoff.
+MAX_BACKOFF = 120
 
 
 class RateLimitedSession(requests.Session):
     """HTTP session with adaptive rate limiting and backoff.
 
-    Shared class-level backoff ensures the whole scan throttles together.
+    Throttle state is class-level so every session in the scan shares it:
+      - 429/503 backoff (Retry-After aware, exponential otherwise)
+      - a minimum gap between requests (``--delay`` / stealth profile)
     """
 
     _lock = threading.Lock()
     _consecutive_429 = 0
     _backoff_until = 0.0
     _announced_backoff = False
+    _min_interval = 0.0   # seconds between requests, scan-wide
+    _next_slot = 0.0      # earliest time the next request may start
+
+    @classmethod
+    def set_delay(cls, seconds: float):
+        """Set the scan-wide minimum gap between requests."""
+        with cls._lock:
+            cls._min_interval = max(0.0, float(seconds or 0.0))
+
+    @classmethod
+    def reset(cls):
+        """Clear shared throttle state (between batch targets / tests)."""
+        with cls._lock:
+            cls._consecutive_429 = 0
+            cls._backoff_until = 0.0
+            cls._announced_backoff = False
+            cls._min_interval = 0.0
+            cls._next_slot = 0.0
+
+    @classmethod
+    def _wait_for_turn(cls):
+        """Sleep for any active backoff window and inter-request delay."""
+        with cls._lock:
+            now = time.time()
+            start = max(now, cls._backoff_until)
+            if cls._min_interval > 0:
+                # Reserve a slot so concurrent threads queue up instead of
+                # all firing together once the delay has elapsed.
+                start = max(start, cls._next_slot)
+                cls._next_slot = start + cls._min_interval
+            wait = start - now
+        if wait > 0:
+            time.sleep(min(wait, MAX_BACKOFF))
 
     def request(self, method, url, **kwargs):
         """Make HTTP request with rate-limit handling and backoff."""
-        # Respect any active backoff window
-        with RateLimitedSession._lock:
-            wait = RateLimitedSession._backoff_until - time.time()
-        if wait > 0:
-            time.sleep(min(wait, 120))
+        self._wait_for_turn()
 
         try:
             resp = super().request(method, url, **kwargs)
-        except requests.exceptions.ConnectTimeout:
-            if logger:
-                logger.debug(f"Connection timeout on {method} {url}")
-            raise NetworkError(f"Connection timeout: {url}") from None
-        except requests.exceptions.ReadTimeout:
-            if logger:
-                logger.debug(f"Read timeout on {method} {url}")
-            raise NetworkError(f"Read timeout: {url}") from None
+        except requests.exceptions.Timeout as e:
+            logger.debug(f"Timeout on {method} {url}: {e}")
+            raise NetworkError(f"Timeout: {url}") from None
         except requests.exceptions.ConnectionError as e:
-            if logger:
-                logger.debug(f"Connection error on {method} {url}: {e}")
+            logger.debug(f"Connection error on {method} {url}: {e}")
             raise NetworkError(f"Connection error: {url}") from e
         except requests.exceptions.RequestException as e:
-            if logger:
-                logger.debug(f"Request exception on {method} {url}: {e}")
+            logger.debug(f"Request exception on {method} {url}: {e}")
             raise NetworkError(f"Request failed: {url}") from e
 
-        # Handle rate limiting
         if resp.status_code in (429, 503):
-            retry_after = None
-            ra_raw = resp.headers.get("Retry-After")
-
-            if ra_raw:
-                ra_raw = ra_raw.strip()
-                if ra_raw.isdigit():
-                    retry_after = int(ra_raw)
-                else:
-                    try:
-                        dt = parsedate_to_datetime(ra_raw)
-                        retry_after = max(0, (dt.timestamp() - time.time()))
-                    except Exception as e:
-                        if logger:
-                            logger.debug(f"Failed to parse Retry-After header: {e}")
-                        retry_after = None
-
-            with RateLimitedSession._lock:
-                RateLimitedSession._consecutive_429 += 1
-                expo = min(2 ** RateLimitedSession._consecutive_429, 60)
-                backoff = (
-                    min(retry_after, 120)
-                    if retry_after is not None
-                    else expo
-                )
-                RateLimitedSession._backoff_until = time.time() + backoff
-
-                if not RateLimitedSession._announced_backoff:
-                    src = "Retry-After" if retry_after is not None else "exponential"
-                    try:
-                        print(
-                            f"  {Fore.YELLOW}⏱ Rate limited (HTTP {resp.status_code}) "
-                            f"— backing off {backoff:.0f}s ({src})"
-                        )
-                    except:
-                        print(f"  Rate limited (HTTP {resp.status_code}) — backing off {backoff:.0f}s ({src})")
-                    RateLimitedSession._announced_backoff = True
-                    if logger:
-                        logger.warning(
-                            f"Rate limited: {resp.status_code}, backing off {backoff:.0f}s"
-                        )
-
+            self._note_rate_limited(resp)
         elif resp.status_code < 400:
             with RateLimitedSession._lock:
                 if RateLimitedSession._consecutive_429 > 0:
@@ -107,12 +97,49 @@ class RateLimitedSession(requests.Session):
 
         return resp
 
+    @staticmethod
+    def _parse_retry_after(raw):
+        """Return Retry-After in seconds, or None if absent/unparseable."""
+        if not raw:
+            return None
+        raw = raw.strip()
+        if raw.isdigit():
+            return int(raw)
+        try:
+            return max(0, parsedate_to_datetime(raw).timestamp() - time.time())
+        except Exception as e:
+            logger.debug(f"Failed to parse Retry-After header: {e}")
+            return None
+
+    def _note_rate_limited(self, resp):
+        retry_after = self._parse_retry_after(resp.headers.get("Retry-After"))
+
+        with RateLimitedSession._lock:
+            RateLimitedSession._consecutive_429 += 1
+            expo = min(2 ** RateLimitedSession._consecutive_429, 60)
+            # Cap a server-requested wait so a hostile/broken header can't
+            # stall the whole scan indefinitely.
+            backoff = min(retry_after, MAX_BACKOFF) if retry_after is not None else expo
+            RateLimitedSession._backoff_until = time.time() + backoff
+
+            if not RateLimitedSession._announced_backoff:
+                src = "Retry-After" if retry_after is not None else "exponential"
+                print(f"  {Fore.YELLOW}⏱ Rate limited (HTTP {resp.status_code}) "
+                      f"— backing off {backoff:.0f}s ({src})")
+                RateLimitedSession._announced_backoff = True
+                logger.warning(f"Rate limited: {resp.status_code}, backing off {backoff:.0f}s")
+
 
 def make_session(config) -> requests.Session:
     """Create HTTP session with auth, proxy, and rate limiting."""
     s = RateLimitedSession()
     s.headers["User-Agent"] = config.user_agent
     s.verify = False
+
+    # Honour --delay / stealth profile for our own requests, not just ffuf.
+    delay = getattr(config, "delay", 0.0)
+    if isinstance(delay, (int, float)) and delay > 0:
+        RateLimitedSession.set_delay(delay)
 
     if config.proxy:
         s.proxies = {"http": config.proxy, "https": config.proxy}
@@ -140,33 +167,17 @@ def detect_scheme(target: str, config) -> str:
     sess = make_session(config)
     for scheme in ("https", "http"):
         try:
-            resp = sess.get(
-                f"{scheme}://{target}",
-                timeout=config.timeout,
-                allow_redirects=False,
-            )
-            try:
-                print(f"  \033[92m✓ Scheme detected: {scheme}\033[0m")  # Green
-            except:
-                print(f"  * Scheme detected: {scheme}")
-            if logger:
-                logger.info(f"Detected scheme for {target}: {scheme}")
+            sess.get(f"{scheme}://{target}", timeout=config.timeout,
+                     allow_redirects=False)
+            print(f"{Fore.GREEN}  ✓ Scheme detected: {scheme}")
+            logger.info(f"Detected scheme for {target}: {scheme}")
             return scheme
-        except requests.exceptions.ConnectionError as e:
-            if logger:
-                logger.debug(f"{scheme} connection failed for {target}: {e}")
-            continue
-        except requests.exceptions.Timeout as e:
-            if logger:
-                logger.debug(f"{scheme} timeout for {target}: {e}")
-            continue
         except Exception as e:
-            if logger:
-                logger.debug(f"Error detecting {scheme} for {target}: {e}")
+            logger.debug(f"{scheme} failed for {target}: {e}")
             continue
 
-    if logger:
-        logger.warning(f"Could not detect scheme for {target}, defaulting to http")
+    print(f"{Fore.YELLOW}  ⚠ No response on https or http — defaulting to http")
+    logger.warning(f"Could not detect scheme for {target}, defaulting to http")
     return "http"
 
 
@@ -175,52 +186,27 @@ def revalidate_session(cfg, out: str) -> bool:
     if not cfg.auth_check_url or not cfg.auth_check_text:
         return True
 
+    def _fail(msg: str, colour=Fore.YELLOW) -> bool:
+        print(f"  {colour}⚠ {msg}")
+        try:
+            _log(out, f"> ⚠️ {msg}")
+        except OSError as e:
+            logger.debug(f"Could not write auth-check result to report: {e}")
+        return False
+
     try:
         sess = make_session(cfg)
         r = sess.get(cfg.auth_check_url, timeout=cfg.timeout)
-
-        if cfg.auth_check_text in r.text:
-            if logger:
-                logger.info(f"Session authentication verified at {cfg.auth_check_url}")
-            return True
-
-        msg = "Auth check failed — session may have expired!"
-        try:
-            print(f"  \033[91m⚠ {msg}\033[0m")  # Red
-        except:
-            print(f"  ⚠ {msg}")
-        if logger:
-            logger.warning(
-                f"Auth check failed: expected text not found in {cfg.auth_check_url}"
-            )
-        return False
-
-    except requests.exceptions.Timeout as e:
-        msg = f"Auth check timeout at {cfg.auth_check_url}"
-        try:
-            print(f"  \033[93m⚠ {msg}\033[0m")  # Yellow
-        except:
-            print(f"  ⚠ {msg}")
-        if logger:
-            logger.warning(f"Auth check timeout: {e}")
-        return False
-
     except requests.exceptions.RequestException as e:
-        msg = f"Auth check network error: {e}"
-        try:
-            print(f"  \033[93m⚠ {msg}\033[0m")  # Yellow
-        except:
-            print(f"  ⚠ {msg}")
-        if logger:
-            logger.error(f"Auth check failed with network error: {e}")
-        return False
-
+        logger.warning(f"Auth check network error: {e}")
+        return _fail(f"Auth check network error: {e}")
     except Exception as e:
-        msg = f"Auth check error: {type(e).__name__}: {str(e)[:80]}"
-        try:
-            print(f"  \033[93m⚠ {msg}\033[0m")  # Yellow
-        except:
-            print(f"  ⚠ {msg}")
-        if logger:
-            logger.exception("Unexpected error in auth check")
-        return False
+        logger.exception("Unexpected error in auth check")
+        return _fail(f"Auth check error: {type(e).__name__}: {str(e)[:80]}")
+
+    if cfg.auth_check_text in r.text:
+        logger.info(f"Session authentication verified at {cfg.auth_check_url}")
+        return True
+
+    logger.warning(f"Auth check failed: expected text not found in {cfg.auth_check_url}")
+    return _fail("Auth check failed — session may have expired!", Fore.RED)

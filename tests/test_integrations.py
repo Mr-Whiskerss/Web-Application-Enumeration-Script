@@ -540,9 +540,8 @@ class TestPentestdbPush:
 class TestIntegrationInteraction:
     """Test interactions between webhook and pentestdb integrations."""
 
-    @patch('web_app.integrations.webhook.requests.post')
-    @patch('web_app.integrations.pentestdb.requests.post')
-    def test_both_integrations_succeed(self, mock_pentestdb, mock_webhook, mock_config):
+    @patch('requests.post')
+    def test_both_integrations_succeed(self, mock_post, mock_config):
         """Test that both webhook and pentestdb can be triggered for same finding.
 
         Verifies:
@@ -554,8 +553,9 @@ class TestIntegrationInteraction:
         mock_config.pentestdb_token = "token"
         mock_config.target = "example.com"
 
-        mock_webhook.return_value = Mock(status_code=200)
-        mock_pentestdb.return_value = Mock(status_code=200)
+        # webhook.py and pentestdb.py share the one requests.post, so a single
+        # patch sees both calls (two stacked patches would shadow each other).
+        mock_post.return_value = Mock(status_code=200)
 
         finding = Finding(
             title="Test",
@@ -567,12 +567,13 @@ class TestIntegrationInteraction:
         webhook.webhook_notify(finding, mock_config)
         pentestdb.pentestdb_push(finding, mock_config)
 
-        mock_webhook.assert_called_once()
-        mock_pentestdb.assert_called_once()
+        assert mock_post.call_count == 2
+        urls = [c.args[0] for c in mock_post.call_args_list]
+        assert urls[0] == "https://discord.com/api/webhooks/123/abc"
+        assert urls[1].startswith("https://pentestdb.internal")
 
-    @patch('web_app.integrations.webhook.requests.post')
-    @patch('web_app.integrations.pentestdb.requests.post')
-    def test_webhook_failure_doesnt_prevent_pentestdb(self, mock_pentestdb, mock_webhook, mock_config):
+    @patch('requests.post')
+    def test_webhook_failure_doesnt_prevent_pentestdb(self, mock_post, mock_config):
         """Test that webhook timeout doesn't prevent pentestdb push.
 
         Verifies:
@@ -584,8 +585,7 @@ class TestIntegrationInteraction:
         mock_config.pentestdb_token = "token"
         mock_config.target = "example.com"
 
-        mock_webhook.side_effect = requests.exceptions.Timeout()
-        mock_pentestdb.return_value = Mock(status_code=200)
+        mock_post.side_effect = [requests.exceptions.Timeout(), Mock(status_code=200)]
 
         finding = Finding(
             title="Test",
@@ -597,5 +597,7 @@ class TestIntegrationInteraction:
         webhook.webhook_notify(finding, mock_config)
         pentestdb.pentestdb_push(finding, mock_config)
 
-        mock_webhook.assert_called_once()
-        mock_pentestdb.assert_called_once()
+        assert mock_post.call_count == 2
+        urls = [c.args[0] for c in mock_post.call_args_list]
+        assert urls[0] == "https://discord.com/api/webhooks/123/abc"
+        assert urls[1].startswith("https://pentestdb.internal")

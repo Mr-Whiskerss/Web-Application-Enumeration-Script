@@ -109,7 +109,9 @@ class TestValidate:
         assert validate("example.com") == "domain"
         assert validate("sub.example.com") == "domain"
         assert validate("my-domain.co.uk") == "domain"
-        assert validate("a.b") == "domain"
+        assert validate("a.io") == "domain"
+        # A TLD is at least two letters
+        assert validate("a.b") is None
 
     def test_validate_domain_with_port(self):
         """validate() accepts domains with valid ports."""
@@ -314,7 +316,7 @@ class TestDiffFindings:
             f.flush()
             try:
                 result = diff_findings([], f.name)
-                assert result == {}
+                assert result == {"new": [], "resolved": [], "unchanged": 0}
             finally:
                 os.unlink(f.name)
 

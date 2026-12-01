@@ -273,14 +273,14 @@ class TestToolOk:
 class TestToolCheckIntegration:
     """Integration tests for tool_check functions."""
 
-    @patch('web_app.utils.tool_check._is_root', return_value=True)
-    def test_root_sudo_integration(self, mock_is_root):
+    @patch('os.geteuid', return_value=0)
+    def test_root_sudo_integration(self, mock_geteuid):
         """When root, _sudo() returns empty and _is_root() is True."""
         assert _is_root() is True
         assert _sudo() == []
 
-    @patch('web_app.utils.tool_check._is_root', return_value=False)
-    def test_non_root_sudo_integration(self, mock_is_root):
+    @patch('os.geteuid', return_value=1000)
+    def test_non_root_sudo_integration(self, mock_geteuid):
         """When not root, _sudo() returns ['sudo']."""
         assert _is_root() is False
         assert _sudo() == ["sudo"]

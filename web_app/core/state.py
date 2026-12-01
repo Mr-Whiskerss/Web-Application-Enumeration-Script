@@ -60,11 +60,23 @@ class DiscoveredState:
 class ScanState:
     """Track scan progress for resumability."""
 
-    def __init__(self, state_file: str, target: str):
+    def __init__(self, state_file: str, target: str, resume: bool = True):
+        """
+        Args:
+            state_file: Path of the JSON state file.
+            target: Target this state belongs to.
+            resume: If False, any existing state is discarded so every phase
+                runs again. If True, previously completed phases are skipped.
+        """
         self._file = state_file
         self._target = target
         self._done: List[str] = []
         self._start = datetime.now().isoformat()
+        self._lock = threading.Lock()   # phases mark() from worker threads
+
+        if not resume:
+            self._remove_file()
+            return
 
         if os.path.exists(state_file):
             try:
@@ -105,16 +117,26 @@ class ScanState:
                     logger.error(f"Unexpected error loading state: {e}")
                 print(f"  \033[93m[STATE] Unexpected error loading state, starting fresh.\033[0m")
 
+    @property
+    def completed(self) -> List[str]:
+        """Phases completed so far (copy)."""
+        with self._lock:
+            return list(self._done)
+
     def done(self, phase: str) -> bool:
         """Check if phase is marked complete."""
-        return phase in self._done
+        with self._lock:
+            return phase in self._done
 
     def mark(self, phase: str):
         """Mark a phase as complete. Uses atomic write to prevent corruption."""
-        if phase not in self._done:
+        with self._lock:
+            if phase in self._done:
+                return
             self._done.append(phase)
 
             try:
+                # Write to a temp file then replace: atomic on POSIX and Windows.
                 temp_file = self._file + ".tmp"
                 with open(temp_file, "w") as fh:
                     json.dump(
@@ -127,90 +149,104 @@ class ScanState:
                         fh,
                         indent=2,
                     )
+                os.replace(temp_file, self._file)
+                logger.debug(f"Marked phase as complete: {phase}")
 
-                if os.name == "nt":  # Windows
-                    if os.path.exists(self._file):
-                        os.replace(temp_file, self._file)
-                    else:
-                        os.rename(temp_file, self._file)
-                else:  # POSIX
-                    os.replace(temp_file, self._file)
-
-                if logger:
-                    logger.debug(f"Marked phase as complete: {phase}")
-
-            except IOError as e:
-                if logger:
-                    logger.error(f"Failed to write state file: {e}")
+            except OSError as e:
+                logger.error(f"Failed to write state file: {e}")
             except Exception as e:
-                if logger:
-                    logger.error(f"Unexpected error marking phase: {e}")
+                logger.error(f"Unexpected error marking phase: {e}")
+
+    def _remove_file(self):
+        try:
+            os.remove(self._file)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning(f"Failed to remove state file: {e}")
 
     def clear(self):
-        """Clear state file."""
-        self._done = []
-        if os.path.exists(self._file):
-            os.remove(self._file)
+        """Forget completed phases and delete the state file."""
+        with self._lock:
+            self._done = []
+            self._remove_file()
+
+
+def split_host_port(target: str) -> str:
+    """Return just the host from 'host', 'host:port', '[v6]' or '[v6]:port'."""
+    t = target.strip()
+    if t.startswith("["):                       # [2001:db8::1]:8443
+        return t[1:].split("]", 1)[0]
+    if t.count(":") == 1:                       # host:port / 1.2.3.4:port
+        host, port = t.split(":")
+        if port.isdigit():
+            return host
+    return t                                    # bare host or bare IPv6
 
 
 class ScopeChecker:
-    """Validate targets against scope (IPv4/IPv6 CIDRs and domains)."""
+    """Validate targets against scope (IPv4/IPv6 CIDRs and domains).
+
+    Fails closed: when a scope file is given, anything that cannot be shown
+    to be in scope is treated as out of scope.
+    """
 
     def __init__(self, scope_file: Optional[str] = None):
         self.domains: List[str] = []
         self.cidrs: List = []  # IPv4Network | IPv6Network
         self.enabled = scope_file is not None
 
-        if scope_file and os.path.exists(scope_file):
-            for line in open(scope_file):
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
+        if scope_file is None:
+            return
+        if not os.path.isfile(scope_file):
+            # Previously a typo'd path silently produced an empty scope.
+            raise FileNotFoundError(f"Scope file not found: {scope_file}")
 
-                # Try IPv4 then IPv6 network, fall back to domain
+        with open(scope_file) as fh:
+            for line in fh:
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
                 try:
-                    self.cidrs.append(ipaddress.IPv4Network(line, strict=False))
+                    self.cidrs.append(ipaddress.ip_network(line, strict=False))
                     continue
                 except ValueError:
                     pass
+                domain = line.lower()
+                if domain.startswith("*."):
+                    domain = domain[2:]
+                self.domains.append(domain.strip("."))
 
-                try:
-                    self.cidrs.append(ipaddress.IPv6Network(line, strict=False))
-                    continue
-                except ValueError:
-                    pass
-
-                self.domains.append(line.lower().lstrip("*."))
+    def _ip_in_scope(self, addr) -> bool:
+        # `addr in net` is simply False across mismatched IP versions.
+        return any(addr in net for net in self.cidrs)
 
     def check(self, target: str) -> bool:
-        """Check if target is in scope."""
+        """Check if target (host, host:port, IP or IP:port) is in scope."""
         if not self.enabled:
             return True
 
+        host = split_host_port(target)
+
         # IP literal check
         try:
-            addr = ipaddress.ip_address(target)
-            return any(addr in net for net in self.cidrs)
+            return self._ip_in_scope(ipaddress.ip_address(host))
         except ValueError:
             pass
 
         # Domain match
-        t = target.lower()
+        t = host.lower().rstrip(".")
         if any(t == d or t.endswith("." + d) for d in self.domains):
             return True
 
-        # Resolve domain → check IP against CIDRs
+        # Resolve domain → every address it resolves to (v4 and v6) must be
+        # inside a scoped CIDR, otherwise traffic could land out of scope.
         if self.cidrs:
             try:
-                resolved = socket.gethostbyname(target)
-                addr = ipaddress.ip_address(resolved)
-                for net in self.cidrs:
-                    try:
-                        if addr in net:
-                            return True
-                    except (TypeError, ValueError):
-                        continue
-            except Exception:
-                pass
+                infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+                addrs = {ipaddress.ip_address(i[4][0].split("%", 1)[0]) for i in infos}
+            except (OSError, ValueError):
+                return False
+            return bool(addrs) and all(self._ip_in_scope(a) for a in addrs)
 
         return False

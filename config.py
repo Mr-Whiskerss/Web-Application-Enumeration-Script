@@ -10,7 +10,7 @@ Handles loading, merging, and validating configuration from:
 """
 
 import os
-import sys
+import copy
 import logging
 from typing import Dict, Any, Optional, List
 from pathlib import Path
@@ -37,6 +37,8 @@ DEFAULT_CONFIG = {
         "delay": 0.0,
         "full_ports": False,
         "verbose": False,
+        "proxy": None,        # e.g. http://127.0.0.1:8080
+        "user_agent": None,   # None = built-in browser User-Agent
 
         "wordlists": {
             "common": "/usr/share/seclists/Discovery/Web-Content/common.txt",
@@ -308,8 +310,8 @@ class ConfigManager:
 
     def _load_all(self):
         """Load and merge all config sources in priority order."""
-        # Start with defaults
-        self.config = DEFAULT_CONFIG.copy()
+        # Start with defaults (deep copy: set() must never mutate DEFAULT_CONFIG)
+        self.config = copy.deepcopy(DEFAULT_CONFIG)
 
         # Load user global config
         user_config_path = Path.home() / ".webrecon-config.yaml"
@@ -331,6 +333,9 @@ class ConfigManager:
 
         # Load explicit config file (highest priority)
         if self.explicit_config:
+            if not Path(self.explicit_config).is_file():
+                # A typo'd -C path used to be ignored, silently scanning with defaults.
+                raise FileNotFoundError(f"Config file not found: {self.explicit_config}")
             explicit = load_config_file(self.explicit_config)
             if explicit:
                 self.config = merge_configs(self.config, explicit)
@@ -339,6 +344,27 @@ class ConfigManager:
 
         # Expand any remaining env vars
         self.config = expand_env_vars(self.config)
+        self._coerce_numeric()
+
+    # Settings that must be numbers. A value such as ``threads: $THREADS``
+    # arrives from the environment as the string "25"; convert it here,
+    # otherwise validation would discard it and fall back to the default.
+    _NUMERIC_KEYS = {
+        "scanning.threads": int, "scanning.timeout": int, "scanning.rate": int,
+        "scanning.delay": float,
+        "tools.nmap_timeout": int, "tools.nmap_full_timeout": int,
+        "tools.whatweb_timeout": int, "tools.arjun_timeout": int,
+        "tools.nuclei_timeout": int, "tools.nikto_timeout": int,
+    }
+
+    def _coerce_numeric(self):
+        for key, cast in self._NUMERIC_KEYS.items():
+            val = self.get(key)
+            if isinstance(val, str):
+                try:
+                    self.set(key, cast(val.strip()))
+                except ValueError:
+                    pass  # left as-is; validate_config reports it
 
     def get(self, key: str, default: Any = None) -> Any:
         """Get config value using dot notation. Example: cfg.get('scanning.threads', 5)"""
@@ -356,8 +382,8 @@ class ConfigManager:
         return {}
 
     def to_dict(self) -> Dict[str, Any]:
-        """Return entire config as dict."""
-        return self.config.copy()
+        """Return entire config as an independent (deep) copy."""
+        return copy.deepcopy(self.config)
 
     def __repr__(self) -> str:
         import json
@@ -386,23 +412,47 @@ def validate_config(config: ConfigManager) -> bool:
 
     # Check scanning section
     threads = config.get("scanning.threads", 5)
-    if not isinstance(threads, int) or threads < 1:
+    if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
         logger.warning(f"Invalid scanning.threads: {threads}, using default 5")
         config.set("scanning.threads", 5)
         valid = False
 
     timeout = config.get("scanning.timeout", 10)
-    if not isinstance(timeout, int) or timeout < 1:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         logger.warning(f"Invalid scanning.timeout: {timeout}, using default 10")
         config.set("scanning.timeout", 10)
         valid = False
 
-    # Check wordlist paths exist
-    wordlists = config.get("scanning.wordlists", {})
+    delay = config.get("scanning.delay", 0.0)
+    if isinstance(delay, bool) or not isinstance(delay, (int, float)) or delay < 0:
+        logger.warning(f"Invalid scanning.delay: {delay}, using default 0.0")
+        config.set("scanning.delay", 0.0)
+        valid = False
+
+    rate = config.get("scanning.rate", 50)
+    if isinstance(rate, bool) or not isinstance(rate, int) or rate < 1:
+        logger.warning(f"Invalid scanning.rate: {rate}, using default 50")
+        config.set("scanning.rate", 50)
+        valid = False
+
+    threshold = config.get("integrations.webhook_threshold", "HIGH")
+    if str(threshold).upper() not in ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"):
+        logger.warning(f"Invalid integrations.webhook_threshold: {threshold}, using HIGH")
+        config.set("integrations.webhook_threshold", "HIGH")
+        valid = False
+
+    # Check wordlist paths exist. A wordlist the user configured that is
+    # missing is an error; the built-in default paths simply may not be
+    # installed on this machine, which is only worth a debug note.
+    wordlists = config.get("scanning.wordlists", {}) or {}
+    defaults = DEFAULT_CONFIG["scanning"]["wordlists"]
     for name, path in wordlists.items():
         if path and not Path(path).exists():
-            logger.warning(f"Wordlist not found: {name} → {path}")
-            valid = False
+            if defaults.get(name) == path:
+                logger.debug(f"Default wordlist not installed: {name} → {path}")
+            else:
+                logger.warning(f"Wordlist not found: {name} → {path}")
+                valid = False
 
     return valid
 

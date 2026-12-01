@@ -8,6 +8,7 @@ evidence, recommendation, phase, and timestamp fields per finding.
 
 import os
 import json
+from enum import Enum
 from dataclasses import asdict
 from typing import List, Dict
 
@@ -29,7 +30,8 @@ def save_findings(findings: List[Finding], path: str):
         None - writes directly to file
     """
     with open(path, 'w') as fh:
-        json.dump([asdict(f) for f in findings], fh, indent=2, default=str)
+        json.dump([asdict(f) for f in findings], fh, indent=2,
+                  default=lambda o: o.value if isinstance(o, Enum) else str(o))
 
 
 def diff_findings(current: List[Finding], prev_file: str) -> Dict:
@@ -52,7 +54,8 @@ def diff_findings(current: List[Finding], prev_file: str) -> Dict:
     if not os.path.exists(prev_file):
         return {}
     try:
-        prev = {f['title'] for f in json.load(open(prev_file))}
+        with open(prev_file) as fh:
+            prev = {f['title'] for f in json.load(fh)}
         curr = {f.title for f in current}
         return {
             "new":       [asdict(f) for f in current if f.title not in prev],

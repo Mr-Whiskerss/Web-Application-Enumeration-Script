@@ -36,8 +36,9 @@ def _tool_ok(name: str, output_file: str) -> bool:
 
 
 def _is_root() -> bool:
-    """Check if running with root privileges."""
-    return os.geteuid() == 0
+    """Check if running with root privileges (False where geteuid is unavailable, e.g. Windows)."""
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
 
 
 def _sudo() -> List[str]:

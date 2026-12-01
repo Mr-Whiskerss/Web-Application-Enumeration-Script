@@ -33,8 +33,8 @@ WebRecon glues together the tools you already use — `nuclei`, `katana`, `arjun
 
 - **Discovery-driven** — crawler, Wayback, robots, and OpenAPI/WSDL parsing all feed a shared state (`urls`, `params`, `endpoints`) that the SQLi / XSS / SSRF / traversal phases consume. You test parameters the app actually exposes.
 - **Low false-positive by design** — catch-all routing detection, differential SSTI, JSON-shape GraphQL validation, content-signature checks on exposed-file probes, and a page-stability guard on boolean SQLi.
-- **Safe by default** — aggressive checks (time-based SQLi, request smuggling, default-credential submission) are gated behind `--no-intrusive`.
-- **Resumable & batch-capable** — target-aware state file, `--resume`, and `-iL` list scanning with per-target outputs.
+- **Intrusive checks are opt-out** — the default `full` profile runs everything, including aggressive checks (time-based SQLi, request smuggling, default-credential submission). Pass `--no-intrusive` (or use `--profile stealth`) to leave them out.
+- **Resumable & batch-capable** — target-aware state file, `--resume` (skips completed phases and keeps the findings and crawl data already collected; a plain re-run starts fresh), and `-iL` list scanning with per-target outputs.
 - **Reports you can hand over** — filterable dark-themed HTML, Markdown, and structured JSON suitable for import pipelines.
 - **Professional modular architecture** — clean separation of concerns with 23+ modules for easy extension, maintenance, and testing.
 
@@ -48,7 +48,8 @@ web_app/
 │   ├── session.py          # RateLimitedSession, adaptive backoff, 429/503 handling
 │   ├── state.py            # ScanState, ScopeChecker, DiscoveredState
 │   ├── findings.py         # Finding dataclass, severity, deduplication
-│   ├── config.py           # ConfigManager, YAML parsing, env var expansion
+│   ├── config.py           # ScanConfig / ScanProfile / TargetType dataclasses
+│   ├── exceptions.py       # WebReconException, NetworkError, ToolNotFound, …
 │   └── discovery.py        # Shared discovery state (URLs, params, endpoints)
 │
 ├── phases/                  # 47 scanning phase functions (9 modules)
@@ -77,9 +78,10 @@ web_app/
 │   ├── output.py           # Thread-safe logging and formatting
 │   └── helpers.py          # General utilities (validation, sanitization, normalization)
 │
-├── main.py                  # Orchestrator: coordinates all modules
-├── config.py               # Legacy entry point (imports from main.py)
-└── web_app.py              # CLI entry point (imports from main.py)
+└── main.py                  # Work-in-progress modular orchestrator (see note below)
+
+web_app.py                   # CLI entry point — the script you run
+config.py                    # ConfigManager: YAML config files, env var expansion
 
 tests/                       # Comprehensive test suite (350+ tests)
 ├── test_core/              # Core module tests (170 tests)
@@ -94,6 +96,13 @@ configs/                     # Configuration profiles
 ├── config.stealth.yaml     # Slow profile (threads: 2, rate: 10)
 └── config.minimal.yaml     # Bare essentials
 ```
+
+> **Status of the split.** `web_app.py` is the working entry point. It takes its
+> core (`web_app/core`), utilities (`web_app/utils`) and reports
+> (`web_app/reporting`) from the package, so those are shared and unit-tested.
+> The phase functions themselves still live in `web_app.py`; the copies under
+> `web_app/phases/` and `web_app/main.py` are an unfinished port and are not
+> used at runtime.
 
 **Key architectural features:**
 - **Thread-safe operations** — locks for concurrent logging and state management
